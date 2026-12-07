@@ -18,11 +18,22 @@
 //   POST   /v1/checks         { mode?, roblox_id?, player?, requested_by?, matches? } -> { id, code, command, expires_at }
 //   GET    /v1/checks         ?q= &verdict= &mode= &before= &limit=
 //   GET    /v1/checks/<id>    the full report
+//   PUT    /v1/checks/<id>/outcome   { outcome: banned | cleared | null, by?, note? }
+//   GET    /v1/marks          files staff marked as a cheat or as safe
+//   PUT    /v1/marks          { kind, value, verdict: cheat | safe, note?, by?, check_id? }
+//   DELETE /v1/marks          { kind, value }
+//   GET    /v1/stats          how often each finding ended in a ban
+// Rules (Authorization: Bearer <ADMIN_SECRET>). They decide what each finding means and are kept out of this repository:
+//   GET    /admin/rules
+//   PUT    /admin/rules       the whole rule document
+//   POST   /admin/regrade     { after?, limit? }  grades stored reports again with the current rules
 // The player's PC:
 //   GET    /run               the command every player pastes: asks for their code, then loads /c/<code>
 //   GET    /c/<code>          the script, once, with this check's signing key inside
 //   POST   /v1/report         signed PC check result
 //   POST   /v1/live           signed live monitor update
+
+import { compileRules, judge } from './judge.js';
 
 const MAX_BODY = 1_500_000;                 // bytes per request
 const PER_MINUTE = 20;                      // unauthenticated requests per IP per minute
@@ -42,8 +53,6 @@ const API_KEY = /^bsmm_[A-Za-z0-9_-]{43}$/;
 const ROBLOX_ID = /^\d{1,20}$/;
 const DISCORD_WEBHOOK = /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d{15,25}\/[\w-]{20,200}$/;
 
-// Trust score: starts at 100, these are subtracted.
-const UNTRUSTED_REPORT = new Set(['fast_scan', 'missing_checks', 'version_mismatch']);
 
 // Program activity: when each program ran on the PC, compared with the matches the bot says the player was in.
 const MAX_PROGRAMS = 1200;
@@ -57,15 +66,43 @@ const SIGNATURES = ['signed', 'unsigned', 'missing', 'unknown'];
 const FILE_HASH = /^[0-9a-f]{64}$/;
 const MAX_HASHES = 90; // D1 allows 100 bound values in one statement
 const MAX_LOADED = 40; // files found loaded inside other programs, per report
-const FLAGGED_FAILS = 2;    // a PC whose own scan failed this many checks counts as flagged when programs are compared
+const MAX_FILES = 400;  // programs described in detail, per report
+const MAX_RULES = 400_000; // bytes of rule document
+const MIN_IMPORTS = 25; // a program importing fewer functions than this looks like every other small program
 const SHARED_MARGIN = 0.25; // how much more common than usual a program must be on flagged PCs to be held against anyone
-const WEIGHTS = { fail: 18, failCap: 60, warn: 4, warnCap: 28, notAdmin: 10, liveFail: 10, liveWarn: 3, liveCap: 40 };
-const LABELS = [
-  { below: 40, label: 'HIGH RISK', color: 0xfb4d6d },
-  { below: 70, label: 'SUSPICIOUS', color: 0xf97316 },
-  { below: 90, label: 'REVIEW', color: 0xfbbf24 },
-  { below: 101, label: 'TRUSTED', color: 0x34d399 },
-];
+const COMPANION_WINDOW = 10 * 60_000; // a program started this close to Roblox started with it
+const COMPANION_STARTS = 3; // times a program has to start with Roblox before it is pointed out
+const COMPANION_SHARE = 0.75; // and the share of its starts that were with Roblox
+const LIVE_KEPT = 200; // alerts kept from a running live monitor
+
+// The verdict comes from the strongest evidence, not from how many checks tripped. The label and score
+// are what older readers of this API expect; the tier is the verdict.
+const TIERS = {
+  confirmed: { title: 'CONFIRMED', label: 'HIGH RISK', score: 10, color: 0xfb4d6d },
+  strong: { title: 'STRONG EVIDENCE', label: 'SUSPICIOUS', score: 50, color: 0xf97316 },
+  incomplete: { title: 'INCOMPLETE', label: 'REVIEW', score: 80, color: 0xfbbf24 },
+  clear: { title: 'NOTHING SOLID', label: 'TRUSTED', score: 100, color: 0x34d399 },
+};
+const LABELS = Object.values(TIERS).map((tier) => tier.label);
+const OUTCOMES = ['banned', 'cleared'];
+const MARK_KINDS = ['hash', 'name', 'pdb', 'signer', 'imports', 'origname'];
+const CHAINS = ['microsoft', 'local', 'unsigned', 'invalid', 'unknown'];
+
+// What the relay's own flags are worth. Everything a scan finds is graded by the uploaded rules instead.
+const RETRY = 'Have the player run the check again while you watch.';
+const FLAG_GRADES = {
+  fast_scan: { grade: 'strong', group: 'report', means: 'The report came back faster than a real scan can run, so it was not made by the script the relay served.', ask: RETRY },
+  missing_checks: { grade: 'strong', group: 'report', means: 'Parts of the scan are missing, which happens when the script was edited before it ran.', ask: RETRY },
+  version_mismatch: { grade: 'strong', group: 'report', means: 'The report was made by a different script than the one the relay served.', ask: RETRY },
+  account_mismatch: { grade: 'strong', group: 'identity', means: 'The Roblox account this player verified has never been used on the PC that was checked.', ask: 'Which PC do you play league matches on, and why was the check run on this one?' },
+  shared_program: { grade: 'strong', group: 'league', means: 'A program on this PC is otherwise found almost only on PCs with solid evidence against them.', ask: 'What is this program and where did it come from?' },
+  match_program_deleted: { grade: 'lead', means: 'Programs that ran around several matches are gone. Updaters do this too.' },
+  history_removed: { grade: 'lead', means: 'Launch records that were on this PC at the last check are gone.' },
+  accounts_removed: { grade: 'lead', means: 'Accounts seen on this PC before are gone.' },
+  roblox_companion: { grade: 'lead', means: 'A program without a trusted signature keeps starting together with Roblox.' },
+  storage_during_match: { grade: 'lead', means: 'A USB drive was plugged in or pulled out around a match. Cheats are often kept on one.', ask: 'What is on that drive?' },
+  logging_removed: { grade: 'strong', group: 'tamper', means: 'The last check switched on the Windows setting that records what PowerShell runs. It was switched off again before this check.', ask: 'Who changed the PowerShell logging setting on this PC, and why?' },
+};
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS tenants (
@@ -84,12 +121,26 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS program_sightings (
      tenant_id INTEGER NOT NULL, hash TEXT NOT NULL, check_id TEXT NOT NULL, seen_at INTEGER NOT NULL,
      PRIMARY KEY (tenant_id, hash, check_id))`,
+  'CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+  `CREATE TABLE IF NOT EXISTS marks (
+     tenant_id INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, verdict TEXT NOT NULL,
+     note TEXT, marked_by TEXT, origin TEXT, marked_at INTEGER NOT NULL,
+     PRIMARY KEY (tenant_id, kind, value))`,
+  `CREATE TABLE IF NOT EXISTS rule_hits (
+     tenant_id INTEGER NOT NULL, check_id TEXT NOT NULL, rule TEXT NOT NULL,
+     PRIMARY KEY (tenant_id, check_id, rule))`,
 ];
+// Columns added to checks after the first release.
+const ADDED_COLUMNS = { tier: 'TEXT', outcome: 'TEXT', outcome_by: 'TEXT', outcome_at: 'INTEGER', outcome_note: 'TEXT' };
 
 const prepared = new WeakSet();
 async function ensureSchema(env) {
   if (prepared.has(env.DB)) return;
   await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
+  const have = new Set((await env.DB.prepare('PRAGMA table_info(checks)').all()).results.map((column) => column.name));
+  for (const [name, type] of Object.entries(ADDED_COLUMNS)) {
+    if (!have.has(name)) await env.DB.prepare(`ALTER TABLE checks ADD COLUMN ${name} ${type}`).run();
+  }
   prepared.add(env.DB);
 }
 
@@ -115,23 +166,32 @@ async function route(request, env) {
   const method = request.method;
   if (method === 'GET' && path === '/') return new Response('BSMM relay OK');
   if (!env.DB || !env.ADMIN_SECRET) return json({ error: 'relay not configured' }, 500);
+  await ensureSchema(env);
 
   if (path.startsWith('/admin/')) {
     await requireAdmin(request, env);
-    await ensureSchema(env);
     const id = path.match(/^\/admin\/keys\/(\d{1,9})$/);
     if (method === 'POST' && path === '/admin/keys') return createKey(request, env);
     if (method === 'GET' && path === '/admin/keys') return listKeys(env);
     if (method === 'DELETE' && id) return revokeKey(env, Number(id[1]));
+    if (method === 'GET' && path === '/admin/rules') return json(await storedRules(env));
+    if (method === 'PUT' && path === '/admin/rules') return saveRules(request, env);
+    if (method === 'POST' && path === '/admin/regrade') return regrade(request, env);
     throw new Refused(404, 'not found');
   }
 
-  if (path === '/v1/checks' || path.startsWith('/v1/checks/')) {
+  if (path === '/v1/checks' || path.startsWith('/v1/checks/') || path === '/v1/marks' || path === '/v1/stats') {
     const tenant = await requireTenant(request, env);
     const id = path.match(/^\/v1\/checks\/([^/]+)$/);
+    const outcome = path.match(/^\/v1\/checks\/([^/]+)\/outcome$/);
     if (method === 'POST' && path === '/v1/checks') return createCheck(request, env, tenant, url.origin);
     if (method === 'GET' && path === '/v1/checks') return listChecks(env, tenant, url.searchParams);
     if (method === 'GET' && id && CHECK_ID.test(id[1])) return readCheck(env, tenant, id[1]);
+    if (method === 'PUT' && outcome && CHECK_ID.test(outcome[1])) return setOutcome(request, env, tenant, outcome[1]);
+    if (method === 'GET' && path === '/v1/marks') return listMarks(env, tenant);
+    if (method === 'PUT' && path === '/v1/marks') return saveMark(request, env, tenant);
+    if (method === 'DELETE' && path === '/v1/marks') return removeMark(request, env, tenant);
+    if (method === 'GET' && path === '/v1/stats') return stats(env, tenant);
     throw new Refused(404, 'not found');
   }
 
@@ -209,6 +269,7 @@ async function createCheck(request, env, tenant, origin) {
   const matches = cleanMatches(body.matches);
 
   const now = Date.now();
+  await env.DB.prepare('DELETE FROM rule_hits WHERE tenant_id = ? AND check_id IN (SELECT id FROM checks WHERE tenant_id = ? AND created_at < ?)').bind(tenant.id, tenant.id, now - RETENTION).run();
   await env.DB.prepare('DELETE FROM checks WHERE tenant_id = ? AND created_at < ?').bind(tenant.id, now - RETENTION).run();
   const recent = await env.DB.prepare('SELECT COUNT(*) AS n FROM checks WHERE tenant_id = ? AND created_at > ?').bind(tenant.id, now - 60_000).first();
   if (recent.n >= CHECKS_PER_MINUTE) throw new Refused(429, 'rate limited');
@@ -297,7 +358,140 @@ async function serveScript(request, env, code, origin) {
     .bind(version, await sha256(source), JSON.stringify(expected), check.id).run();
 
   const session = `$global:BsmmSession = @{ Id = '${check.id}'; Key = '${check.key}'; Relay = '${origin}'; Mode = '${check.mode}' }\r\n`;
-  return new Response(session + source, { headers: SCRIPT_HEADERS });
+  return new Response(session + rulesBlock((await loadRules(env)).serve) + source, { headers: SCRIPT_HEADERS });
+}
+
+// What the script matches against is handed over with each check instead of being readable in the
+// public script: only a PC that staff started a check for ever receives it.
+function rulesBlock(serve) {
+  const quote = (value) => `'${String(value).replace(/[\u0000-\u001f\u007f]/g, '').replace(/'/g, "''")}'`;
+  const literal = (value) => (Array.isArray(value) ? `@(${value.map(quote).join(', ')})` : typeof value === 'number' && Number.isFinite(value) ? String(value) : quote(value));
+  const parts = Object.entries(serve).filter(([name]) => /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(name)).map(([name, value]) => `${name} = ${literal(value)}`);
+  return parts.length ? `$global:BsmmRules = @{ ${parts.join('; ')} }\r\n` : '';
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rules, marks and outcomes
+// ---------------------------------------------------------------------------------------------
+
+async function storedRules(env) {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE name = 'rules'").first();
+  return safeParse(row?.value, {});
+}
+
+const withFlagGrades = (doc) => compileRules({ ...doc, flags: { ...FLAG_GRADES, ...(doc.flags || {}) } });
+
+let rulesCache = null;
+async function loadRules(env) {
+  if (rulesCache && rulesCache.db === env.DB && Date.now() - rulesCache.at < 30_000) return rulesCache.rules;
+  rulesCache = { db: env.DB, at: Date.now(), rules: withFlagGrades(await storedRules(env)) };
+  return rulesCache.rules;
+}
+
+async function saveRules(request, env) {
+  const doc = await readJson(request, MAX_RULES);
+  let rules;
+  try { rules = withFlagGrades(doc); } catch (error) { throw new Refused(400, error.message); }
+  await env.DB.prepare("INSERT INTO settings (name, value, updated_at) VALUES ('rules', ?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    .bind(JSON.stringify(doc), Date.now()).run();
+  rulesCache = null;
+  return json({ ok: true, version: rules.version });
+}
+
+async function loadMarks(env, tenantId) {
+  return (await env.DB.prepare('SELECT kind, value, verdict FROM marks WHERE tenant_id = ?').bind(tenantId).all()).results;
+}
+
+async function listMarks(env, tenant) {
+  const { results } = await env.DB.prepare('SELECT kind, value, verdict, note, marked_by AS by, origin, marked_at AS at FROM marks WHERE tenant_id = ? ORDER BY marked_at DESC, kind, value').bind(tenant.id).all();
+  return json({ marks: results });
+}
+
+function markKey(body) {
+  const kind = MARK_KINDS.includes(body.kind) ? body.kind : '';
+  const value = text(body.value, 120).toLowerCase();
+  if (!kind || !value || (kind === 'hash' && !FILE_HASH.test(value))) throw new Refused(400, 'kind and value are required');
+  return { kind, value };
+}
+
+// Marking a file teaches the relay what it was built from as well, so the next build is recognised.
+async function saveMark(request, env, tenant) {
+  const body = await readJson(request);
+  const { kind, value } = markKey(body);
+  if (body.verdict !== 'cheat' && body.verdict !== 'safe') throw new Refused(400, 'verdict must be cheat or safe');
+  const rows = [{ kind, value, origin: null }];
+  if (kind === 'hash' && body.verdict === 'cheat' && CHECK_ID.test(body.check_id || '')) {
+    const row = await env.DB.prepare('SELECT report FROM checks WHERE id = ? AND tenant_id = ?').bind(body.check_id, tenant.id).first();
+    const file = (safeParse(row?.report, null)?.files || []).find((item) => item.hash === value);
+    if (file) {
+      const family = { pdb: file.pdb, signer: file.thumb, origname: file.orig, imports: file.import_count >= MIN_IMPORTS ? file.imports : '' };
+      for (const [name, trait] of Object.entries(family)) if (trait && trait.length >= 4) rows.push({ kind: name, value: trait.toLowerCase(), origin: value });
+    }
+  }
+  const now = Date.now();
+  await env.DB.batch(rows.map((row) => env.DB.prepare(
+    `INSERT INTO marks (tenant_id, kind, value, verdict, note, marked_by, origin, marked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, kind, value) DO UPDATE SET verdict = excluded.verdict, note = excluded.note, marked_by = excluded.marked_by, origin = excluded.origin, marked_at = excluded.marked_at`,
+  ).bind(tenant.id, row.kind, row.value, body.verdict, text(body.note, 200) || null, text(body.by, 64) || null, row.origin, now)));
+  return json({ ok: true, added: rows.length });
+}
+
+async function removeMark(request, env, tenant) {
+  const { kind, value } = markKey(await readJson(request));
+  await env.DB.prepare('DELETE FROM marks WHERE tenant_id = ? AND ((kind = ? AND value = ?) OR origin = ?)').bind(tenant.id, kind, value, kind === 'hash' ? value : '').run();
+  return json({ ok: true });
+}
+
+async function setOutcome(request, env, tenant, id) {
+  const body = await readJson(request);
+  const outcome = body.outcome === null ? null : OUTCOMES.includes(body.outcome) ? body.outcome : undefined;
+  if (outcome === undefined) throw new Refused(400, `outcome must be ${OUTCOMES.join(', ')} or null`);
+  const { meta } = await env.DB.prepare('UPDATE checks SET outcome = ?, outcome_by = ?, outcome_at = ?, outcome_note = ? WHERE id = ? AND tenant_id = ? AND reported_at IS NOT NULL')
+    .bind(outcome, outcome ? text(body.by, 64) || null : null, outcome ? Date.now() : null, outcome ? text(body.note, 300) || null : null, id, tenant.id).run();
+  if (!meta.changes) throw new Refused(404, 'not found');
+  return json({ ok: true });
+}
+
+// How often each rule's findings ended in a ban, from the outcomes staff recorded.
+async function stats(env, tenant) {
+  const [totals, { results }] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COALESCE(SUM(outcome = 'banned'), 0) AS banned, COALESCE(SUM(outcome = 'cleared'), 0) AS cleared, COALESCE(SUM(outcome IS NULL), 0) AS open
+         FROM checks WHERE tenant_id = ? AND reported_at IS NOT NULL`,
+    ).bind(tenant.id).first(),
+    env.DB.prepare(
+      `SELECT h.rule, COUNT(*) AS reports, COALESCE(SUM(c.outcome = 'banned'), 0) AS banned, COALESCE(SUM(c.outcome = 'cleared'), 0) AS cleared
+         FROM rule_hits h JOIN checks c ON c.id = h.check_id WHERE h.tenant_id = ? GROUP BY h.rule ORDER BY reports DESC, h.rule`,
+    ).bind(tenant.id).all(),
+  ]);
+  return json({ outcomes: totals, rules: results });
+}
+
+// Grades the report with the current rules and marks, and works out the verdict from that.
+async function passJudgement(env, tenantId, view) {
+  const [rules, marks] = await Promise.all([loadRules(env), loadMarks(env, tenantId)]);
+  view.judgement = judge(view, rules, marks);
+  view.verdict = { score: TIERS[view.judgement.tier].score, label: TIERS[view.judgement.tier].label, tier: view.judgement.tier };
+}
+
+async function regrade(request, env) {
+  const body = await readJson(request);
+  const limit = Math.min(25, whole(body.limit, 25) || 10);
+  const cursor = String(body.after || '').match(/^(\d{1,16})_(BSMM-[2-9A-HJ-NP-Z]{8})$/);
+  const { results } = await env.DB.prepare(
+    `SELECT id, tenant_id, tier, report, created_at FROM checks
+      WHERE report IS NOT NULL AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?`,
+  ).bind(cursor ? Number(cursor[1]) : 0, cursor ? Number(cursor[1]) : 0, cursor ? cursor[2] : '', limit).all();
+  let changed = 0;
+  for (const row of results) {
+    const view = safeParse(row.report, null);
+    if (!view) continue;
+    await passJudgement(env, row.tenant_id, view);
+    await saveJudgement(env, row, view);
+    if (view.verdict.tier !== row.tier) changed += 1;
+  }
+  const last = results[results.length - 1];
+  return json({ done: results.length, changed, next: results.length === limit ? `${last.created_at}_${last.id}` : null });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -340,7 +534,7 @@ async function fileReport(request, env) {
   if (!claimed) throw refused;
 
   const view = await assemble(env, check, report, { now, ip: clientIp(request) });
-  view.verdict = verdictOf(view);
+  await passJudgement(env, check.tenant_id, view);
   const messageId = await postDiscord(check, reportMessage(view, check), { name: `${check.id}-system-check.txt`, text: reportLog(view, check) });
   await saveReport(env, check, view, { key: '', message_id: messageId, fetch_ip: null });
   return json({ ok: true, id: check.id });
@@ -359,8 +553,11 @@ async function liveUpdate(request, env) {
   // Identity and history are judged once, on the first update, and kept for the rest of the match.
   let view = check.report ? JSON.parse(check.report) : null;
   if (!view) view = await assemble(env, check, cleanReport(body), { now, ip: clientIp(request) });
+  // Only the newest alerts arrive with each update, so the ones that matter are kept until the full log comes.
+  const kept = new Map([...(view.live?.kept || []), ...live.alerts.filter((entry) => entry.level !== 'INFO')].map((entry) => [`${entry.at}|${entry.text}`, { at: entry.at, level: entry.level, text: entry.text }]));
+  live.kept = state === 'ENDED' ? [] : [...kept.values()].slice(-LIVE_KEPT);
   view.live = live;
-  view.verdict = verdictOf(view);
+  await passJudgement(env, check.tenant_id, view);
   // Files loaded during the match are kept for comparison with other PCs, like those a PC check finds.
   await recordSightings(env, check, cleanLoaded(body.loaded).map((file) => file.hash), now);
 
@@ -433,9 +630,18 @@ function cleanReport(body) {
     programs.set(key, run);
   }
   const runs = [...programs.values()].sort((a, b) => b.at - a.at);
+  const devices = list(body.devices, 40)
+    .map((item) => ({ name: text(item && item.name, 60), connected: stamp(item && item.connected), removed: stamp(item && item.removed) }))
+    .filter((device) => device.name && (device.connected || device.removed));
+  const logging = body.logging && typeof body.logging === 'object'
+    ? { before: ['on', 'off', 'unset'].includes(body.logging.before) ? body.logging.before : 'unknown', on: body.logging.on === true }
+    : null;
 
   return {
+    devices,
+    logging,
     clock: stamp(body.clock),
+    files: cleanFiles(body.files),
     loaded: cleanLoaded(body.loaded),
     programs: runs.slice(0, MAX_PROGRAMS),
     programsComplete: runs.length <= MAX_PROGRAMS,
@@ -460,6 +666,31 @@ function cleanLoaded(value) {
     loaded.set(item.hash, { name: path.split(/[\\/]/).pop(), host: text(item.host, 60), hash: item.hash });
   }
   return [...loaded.values()];
+}
+
+// What the script read out of each program nobody vouches for: who signed it and what it was built from.
+function cleanFiles(value) {
+  const files = new Map();
+  for (const item of list(value, MAX_FILES * 2)) {
+    const path = text(item && item.path, 300);
+    if (!path || !FILE_HASH.test(item.hash) || files.has(item.hash)) continue;
+    files.set(item.hash, {
+      path,
+      name: path.split(/[\\/]/).pop(),
+      hash: item.hash,
+      size: whole(item.size, 100_000_000_000),
+      built: stamp(item.built),
+      signer: text(item.signer, 80),
+      company: text(item.company, 80),
+      chain: CHAINS.includes(item.chain) ? item.chain : 'unknown',
+      thumb: /^[0-9a-f]{8,64}$/i.test(String(item.thumb || '')) ? String(item.thumb).toLowerCase() : '',
+      pdb: text(item.pdb, 80),
+      orig: text(item.orig, 80),
+      imports: FILE_HASH.test(item.imports) ? item.imports : '',
+      import_count: whole(item.import_count, 100_000),
+    });
+  }
+  return [...files.values()].slice(0, MAX_FILES);
 }
 
 function cleanLive(body, state) {
@@ -539,8 +770,19 @@ async function assemble(env, check, report, { now, ip }) {
   const programs = await programActivity(env, check, report, now, flag);
   await sharedPrograms(env, check, report, now, flag);
 
+  // The check leaves script logging switched on. Finding it off at the next check means someone undid that.
+  if (report.pc && report.logging && ['off', 'unset'].includes(report.logging.before)) {
+    const last = await env.DB.prepare(
+      `SELECT report FROM checks WHERE tenant_id = ? AND pc_hash = ? AND id != ? AND mode = 'check' AND report IS NOT NULL
+        ORDER BY reported_at DESC, created_at DESC LIMIT 1`,
+    ).bind(check.tenant_id, report.pc, check.id).first();
+    if (safeParse(last?.report, null)?.logging?.on) flag('FAIL', 'logging_removed', 'The last check of this PC switched PowerShell script logging on. It has been switched off since.');
+  }
+
   return {
     programs,
+    logging: report.logging,
+    files: report.files,
     flags,
     timing: { issued: check.created_at, downloaded: check.fetched_at, reported: now, scan_seconds: scanSeconds },
     script: { version: check.script_version || null, reported_version: report.version || null, hash: check.script_hash || null },
@@ -558,6 +800,10 @@ async function assemble(env, check, report, { now, ip }) {
     live: null,
   };
 }
+
+// Windows sometimes records a program by name alone. With no folder there is no file to look at, so the
+// record says the name ran and nothing about whether to trust it.
+const untrusted = (run) => run.sig !== 'signed' && !(run.sig === 'unknown' && !/[\\/]/.test(run.path));
 
 const span = (seconds) => (seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`);
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : word.endsWith('ch') ? 'es' : 's'}`;
@@ -586,7 +832,7 @@ async function programActivity(env, check, report, now, flag) {
   // Signed programs are listed for staff but never count against the player.
   const suspects = new Map();
   for (const match of matches) {
-    const once = new Map(match.runs.filter((run) => run.sig !== 'signed').map((run) => [run.path.toLowerCase(), run]));
+    const once = new Map(match.runs.filter(untrusted).map((run) => [run.path.toLowerCase(), run]));
     for (const [key, run] of once) {
       const entry = suspects.get(key) || { name: run.name, missing: false, matches: 0 };
       entry.matches += 1;
@@ -600,6 +846,9 @@ async function programActivity(env, check, report, now, flag) {
   const label = (entry) => `${entry.name} (${entry.matches} of ${plural(matches.length, 'match')})`;
   if (deleted.length) flag('FAIL', 'match_program_deleted', `Programs that ran around several matches and have since been deleted: ${deleted.slice(0, 5).map(label).join(', ')}.`);
   if (others.length) flag('WARN', 'match_programs', `Programs without a trusted signature ran around this player's matches: ${others.slice(0, 6).map(label).join(', ')}${others.length > 6 ? ` and ${others.length - 6} more` : ''}.`);
+
+  const companions = robloxCompanions(runs);
+  if (companions.length) flag('WARN', 'roblox_companion', `Programs without a trusted signature that keep starting together with Roblox: ${companions.slice(0, 5).map((entry) => `${entry.name} (${entry.paired} of ${plural(entry.starts, 'start')})`).join(', ')}.`);
 
   // A wipe: programs that were in the launch history at the last check of this PC and are gone now.
   if (report.pc && runs.length) {
@@ -616,17 +865,49 @@ async function programActivity(env, check, report, now, flag) {
     if (removed.length) flag('WARN', 'history_removed', `${plural(removed.length, 'program')} that ${removed.length === 1 ? 'was' : 'were'} in this PC's launch history at the last check ${removed.length === 1 ? 'is' : 'are'} no longer in it: ${removed.slice(0, 6).join(', ')}${removed.length > 6 ? '...' : ''}.`);
   }
 
-  return { skew_seconds: shift, runs, matches };
+  // USB drives that came or went around a match. The times are from the PC's clock, like the program times.
+  const moved = (at) => (at ? at + shift * 1000 : null);
+  const devices = report.devices.map((device) => ({ ...device, connected: moved(device.connected), removed: moved(device.removed) }));
+  const around = (at, match) => at && at >= match.started_at - MATCH_LEAD && at <= Math.min(match.ended_at ?? match.started_at + MATCH_LENGTH, now) + MATCH_LEAD;
+  const swapped = devices.filter((device) => matches.some((match) => around(device.connected, match) || around(device.removed, match)));
+  if (swapped.length) flag('WARN', 'storage_during_match', `Storage devices plugged in or pulled out around this player's matches: ${swapped.slice(0, 5).map((device) => device.name).join(', ')}.`);
+
+  return { skew_seconds: shift, runs, matches, devices };
+}
+
+// A cheat for one game is started when that game is, and rarely otherwise. Launchers that start Roblox
+// themselves are left out.
+function robloxCompanions(runs) {
+  const starts = (list) => {
+    const times = [];
+    for (const at of list.map((run) => run.at).sort((a, b) => a - b)) if (!times.length || at - times[times.length - 1] > COMPANION_WINDOW) times.push(at);
+    return times;
+  };
+  const started = runs.filter((run) => run.src !== 'exit' && run.src !== 'journal');
+  const roblox = starts(started.filter((run) => /^RobloxPlayerBeta\.exe$/i.test(run.name)));
+  if (roblox.length < COMPANION_STARTS) return [];
+  const programs = new Map();
+  for (const run of started) {
+    if (!untrusted(run) || /roblox|bloxstrap|fishstrap/i.test(run.path)) continue;
+    const entry = programs.get(run.path.toLowerCase()) || { name: run.name, runs: [] };
+    entry.runs.push(run);
+    programs.set(run.path.toLowerCase(), entry);
+  }
+  return [...programs.values()].map((entry) => {
+    const times = starts(entry.runs);
+    return { name: entry.name, starts: times.length, paired: times.filter((at) => roblox.some((start) => Math.abs(at - start) <= COMPANION_WINDOW)).length };
+  }).filter((entry) => entry.paired >= COMPANION_STARTS && entry.paired / entry.starts >= COMPANION_SHARE).sort((a, b) => b.paired - a.paired);
 }
 
 // Programs nobody has named as a cheat still give themselves away by the company they keep: an unsigned
 // program is fingerprinted by the script, and one that mostly turns up on flagged PCs is itself flagged,
-// whatever it is called. A PC counts as flagged only for what its own scan found, never for a flag raised
-// here, so this cannot feed on itself. A program is held against a player only when it is clearly more
+// whatever it is called. A PC counts as flagged for the solid evidence its own scan found or because staff
+// banned the player, never for a flag raised here, so this cannot feed on itself. A program is held against a player only when it is clearly more
 // common on flagged PCs than flagged PCs are in the league, so a league that mostly checks suspects does
 // not end up blaming whatever launcher they all use.
 async function sharedPrograms(env, check, report, now, flag) {
   const mine = new Map([
+    ...report.files.map((file) => [file.hash, file.name]),
     ...report.programs.filter((run) => run.hash).map((run) => [run.hash, run.name]),
     ...report.loaded.map((file) => [file.hash, file.host ? `${file.name} in ${file.host}` : file.name]),
   ]);
@@ -636,10 +917,10 @@ async function sharedPrograms(env, check, report, now, flag) {
   await env.DB.prepare('DELETE FROM program_sightings WHERE tenant_id = ? AND seen_at < ?').bind(check.tenant_id, now - RETENTION).run();
 
   const [league, { results }] = await Promise.all([
-    env.DB.prepare('SELECT COUNT(*) AS checks, COALESCE(SUM(failed >= ?), 0) AS flagged FROM checks WHERE tenant_id = ? AND id != ? AND reported_at IS NOT NULL')
-      .bind(FLAGGED_FAILS, check.tenant_id, check.id).first(),
+    env.DB.prepare(`SELECT COUNT(*) AS checks, COALESCE(SUM(${FLAGGED}), 0) AS flagged FROM checks c WHERE tenant_id = ? AND id != ? AND reported_at IS NOT NULL`)
+      .bind(check.tenant_id, check.id).first(),
     env.DB.prepare(
-      `SELECT s.hash, c.id, c.pc_hash, c.failed FROM program_sightings s JOIN checks c ON c.id = s.check_id
+      `SELECT s.hash, c.id, c.pc_hash, ${FLAGGED} AS flagged FROM program_sightings s JOIN checks c ON c.id = s.check_id
         WHERE s.tenant_id = ? AND s.check_id != ? AND s.hash IN (${hashes.map(() => '?').join(', ')})`,
     ).bind(check.tenant_id, check.id, ...hashes).all(),
   ]);
@@ -651,7 +932,7 @@ async function sharedPrograms(env, check, report, now, flag) {
     if (report.pc && row.pc_hash === report.pc) continue;
     const pcs = seen.get(row.hash) || new Map();
     const pc = row.pc_hash || row.id;
-    pcs.set(pc, pcs.get(pc) || row.failed >= FLAGGED_FAILS);
+    pcs.set(pc, pcs.get(pc) || Boolean(row.flagged));
     seen.set(row.hash, pcs);
   }
   const shared = [...seen].map(([hash, pcs]) => ({ name: mine.get(hash), pcs: pcs.size, flagged: [...pcs.values()].filter(Boolean).length }))
@@ -667,23 +948,30 @@ async function sharedPrograms(env, check, report, now, flag) {
   await recordSightings(env, check, hashes, now);
 }
 
+const FLAGGED = "(c.outcome = 'banned' OR (c.outcome IS NULL AND c.failed >= 1))";
+
+// For each program on this report: how many other checked PCs have it, and how their checks ended.
+async function leagueMemory(env, tenantId, view) {
+  const hashes = [...new Set([...(view.files || []).map((file) => file.hash), ...view.programs.runs.filter((run) => run.hash && run.sig !== 'signed').map((run) => run.hash)])].slice(0, MAX_HASHES);
+  const league = Object.fromEntries(hashes.map((hash) => [hash, { pcs: 0, solid: 0, banned: 0, cleared: 0 }]));
+  if (!hashes.length) return league;
+  const { results } = await env.DB.prepare(
+    `SELECT s.hash, COALESCE(c.pc_hash, c.id) AS pc, MAX(c.failed >= 1) AS solid, MAX(c.outcome = 'banned') AS banned, MAX(c.outcome = 'cleared') AS cleared
+       FROM program_sightings s JOIN checks c ON c.id = s.check_id
+      WHERE s.tenant_id = ? AND COALESCE(c.pc_hash, c.id) != ? AND s.hash IN (${hashes.map(() => '?').join(', ')}) GROUP BY s.hash, pc`,
+  ).bind(tenantId, view.pc.hash || '', ...hashes).all();
+  for (const row of results) {
+    const entry = league[row.hash];
+    entry.pcs += 1;
+    for (const field of ['solid', 'banned', 'cleared']) entry[field] += row[field] ? 1 : 0;
+  }
+  return league;
+}
+
 async function recordSightings(env, check, hashes, now) {
   if (!hashes.length) return;
   await ensureSchema(env);
   await env.DB.batch(hashes.map((hash) => env.DB.prepare('INSERT OR IGNORE INTO program_sightings (tenant_id, hash, check_id, seen_at) VALUES (?, ?, ?, ?)').bind(check.tenant_id, hash, check.id, now)));
-}
-
-function verdictOf(view) {
-  const count = (items, level) => items.filter((item) => (item.level || item.status) === level).length;
-  const failed = count(view.checks, 'FAIL') + count(view.flags, 'FAIL');
-  const review = count(view.checks, 'WARN') + count(view.flags, 'WARN');
-  let score = 100 - Math.min(WEIGHTS.failCap, failed * WEIGHTS.fail) - Math.min(WEIGHTS.warnCap, review * WEIGHTS.warn);
-  if (!view.admin) score -= WEIGHTS.notAdmin;
-  if (view.live) score -= Math.min(WEIGHTS.liveCap, view.live.counts.fail * WEIGHTS.liveFail + view.live.counts.warn * WEIGHTS.liveWarn);
-  // A report that cannot be the real scan says nothing about the PC, however clean it looks.
-  if (view.flags.some((item) => UNTRUSTED_REPORT.has(item.code))) score = Math.min(score, 25);
-  score = Math.max(0, Math.min(100, score));
-  return { score, label: LABELS.find((entry) => score < entry.below).label };
 }
 
 async function robloxUsers(ids) {
@@ -710,25 +998,40 @@ async function robloxGames(universeIds) {
   return found;
 }
 
+// What the judgement puts in the list: the verdict, how many solid findings the scan itself made (which is
+// what marks a PC as flagged when programs are compared) and how many leads.
+const judgementColumns = (view) => ({
+  report: JSON.stringify(view),
+  score: view.verdict.score,
+  label: view.verdict.label,
+  tier: view.verdict.tier,
+  failed: view.judgement.solid,
+  review: view.judgement.counts.lead,
+});
+
+async function updateCheck(env, id, columns) {
+  const names = Object.keys(columns);
+  await env.DB.prepare(`UPDATE checks SET ${names.map((name) => `${name} = ?`).join(', ')} WHERE id = ?`).bind(...names.map((name) => columns[name] ?? null), id).run();
+}
+
+async function saveJudgement(env, check, view, changes = {}) {
+  await updateCheck(env, check.id, { ...judgementColumns(view), ...changes });
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM rule_hits WHERE tenant_id = ? AND check_id = ?').bind(check.tenant_id, check.id),
+    ...view.judgement.fired.slice(0, 80).map((rule) => env.DB.prepare('INSERT OR IGNORE INTO rule_hits (tenant_id, check_id, rule) VALUES (?, ?, ?)').bind(check.tenant_id, check.id, rule)),
+  ]);
+}
+
 async function saveReport(env, check, view, changes) {
-  // A PC check counts its checks; a live monitor has none and counts its alerts.
-  const failed = view.checks.filter((item) => item.status === 'FAIL').length + (view.live?.counts.fail ?? 0);
-  const review = view.checks.filter((item) => item.status === 'WARN').length + (view.live?.counts.warn ?? 0);
   const accounts = view.roblox.accounts;
   const columns = {
-    report: JSON.stringify(view),
-    score: view.verdict.score,
-    label: view.verdict.label,
-    failed,
-    review,
     flag_count: view.flags.length,
     pc_hash: view.pc.hash,
     account_ids: accounts.map((account) => account.id).join(','),
     search: searchText([check.id, check.player, check.requested_by, check.roblox_id, view.pc.hash, ...accounts.flatMap((account) => [account.id, account.name, account.displayName])]),
     ...changes,
   };
-  const names = Object.keys(columns);
-  await env.DB.prepare(`UPDATE checks SET ${names.map((name) => `${name} = ?`).join(', ')} WHERE id = ?`).bind(...names.map((name) => columns[name] ?? null), check.id).run();
+  await saveJudgement(env, check, view, columns);
 }
 
 const searchText = (parts) => parts.filter(Boolean).join(' ').toLowerCase();
@@ -756,14 +1059,15 @@ function summary(row, now) {
     fetched_at: row.fetched_at,
     reported_at: row.reported_at,
     ended_at: row.ended_at,
-    verdict: row.label ? { score: row.score, label: row.label } : null,
+    verdict: row.label ? { score: row.score, label: row.label, tier: row.tier ?? null } : null,
+    outcome: row.outcome ?? null,
     failed: row.failed ?? 0,
     review: row.review ?? 0,
     flag_count: row.flag_count ?? 0,
   };
 }
 
-const SUMMARY_COLUMNS = 'id, mode, player, roblox_id, requested_by, created_at, expires_at, fetched_at, reported_at, ended_at, score, label, failed, review, flag_count';
+const SUMMARY_COLUMNS = 'id, mode, player, roblox_id, requested_by, created_at, expires_at, fetched_at, reported_at, ended_at, score, label, tier, outcome, failed, review, flag_count';
 
 async function listChecks(env, tenant, params) {
   const now = Date.now();
@@ -772,7 +1076,7 @@ async function listChecks(env, tenant, params) {
   const query = text(params.get('q') || '', 80).toLowerCase();
   if (query) { where.push("search LIKE ? ESCAPE '\\'"); args.push(`%${query.replace(/[\\%_]/g, '\\$&')}%`); }
   const verdict = params.get('verdict');
-  if (verdict) { if (!LABELS.some((entry) => entry.label === verdict)) throw new Refused(400, 'bad verdict'); where.push('label = ?'); args.push(verdict); }
+  if (verdict) { if (!LABELS.includes(verdict)) throw new Refused(400, 'bad verdict'); where.push('label = ?'); args.push(verdict); }
   const mode = params.get('mode');
   if (mode) { if (!SCRIPT_FILES[mode]) throw new Refused(400, 'bad mode'); where.push('mode = ?'); args.push(mode); }
   const before = params.get('before');
@@ -805,13 +1109,32 @@ async function listChecks(env, tenant, params) {
 }
 
 async function readCheck(env, tenant, id) {
-  const row = await env.DB.prepare(`SELECT ${SUMMARY_COLUMNS}, report FROM checks WHERE id = ? AND tenant_id = ?`).bind(id, tenant.id).first();
+  const row = await env.DB.prepare(`SELECT ${SUMMARY_COLUMNS}, tenant_id, outcome_by, outcome_at, outcome_note, report FROM checks WHERE id = ? AND tenant_id = ?`).bind(id, tenant.id).first();
   if (!row) throw new Refused(404, 'not found');
   const view = safeParse(row.report, null);
-  const base = summary(row, Date.now());
-  if (!view) return json({ ...base, flags: [], checks: [], roblox: null, pc: null, facts: {}, timing: null, script: null, live: null });
+  if (!view) return json({ ...summary(row, Date.now()), flags: [], checks: [], roblox: null, pc: null, facts: {}, timing: null, script: null, live: null, judgement: null, files: [], league: {}, marks: [] });
+
+  // Rules and marks change after a report is filed. It is judged again when it is opened, and kept if that changed anything.
+  const before = JSON.stringify(view.judgement ?? null);
+  await passJudgement(env, tenant.id, view);
+  if (JSON.stringify(view.judgement) !== before) {
+    await saveJudgement(env, row, view);
+    Object.assign(row, judgementColumns(view));
+  }
+
+  const hashes = new Set([...(view.files || []).map((file) => file.hash), ...view.programs.runs.map((run) => run.hash).filter(Boolean)]);
+  const names = new Set([...(view.files || []).map((file) => file.name.toLowerCase()), ...view.programs.runs.map((run) => run.name.toLowerCase())]);
+  const marks = (await loadMarks(env, tenant.id)).filter((mark) => (mark.kind === 'hash' && hashes.has(mark.value)) || (mark.kind === 'name' && names.has(mark.value)));
   const { verdict, ...detail } = view;
-  return json({ ...base, ...detail, pc: { ...view.pc, hash: view.pc.hash ? view.pc.hash.slice(0, 12) : null } });
+  return json({
+    ...summary(row, Date.now()),
+    ...detail,
+    files: view.files || [],
+    outcome: row.outcome ? { value: row.outcome, by: row.outcome_by, at: row.outcome_at, note: row.outcome_note } : null,
+    league: await leagueMemory(env, tenant.id, view),
+    marks,
+    pc: { ...view.pc, hash: view.pc.hash ? view.pc.hash.slice(0, 12) : null },
+  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -840,7 +1163,17 @@ async function postDiscord(check, payload, file = null, editId = null) {
 }
 
 const cut = (value, max) => (value.length <= max ? value : value.slice(0, Math.max(0, max - 3)) + '...');
-const colorOf = (label) => LABELS.find((entry) => entry.label === label).color;
+const count = (number, word) => `${number} ${word}`;
+
+// The findings that decide the verdict, strongest first, each with the question it raises.
+function evidenceText(view, max) {
+  const lines = view.judgement.evidence.slice(0, 6).flatMap((item) => [
+    cut(`${item.grade.toUpperCase()}  ${item.check}: ${item.text}${item.count > 1 ? ` (x${item.count})` : ''}`, 210),
+    ...(item.ask ? [`        Ask: ${cut(item.ask, 190)}`] : []),
+  ]);
+  return cut(lines.join('\n'), max);
+}
+const tally = (view) => { const { confirmed, strong, lead } = view.judgement.counts; return `${count(confirmed, 'confirmed')}, ${count(strong, 'strong')}, ${plural(lead, 'lead')}`; };
 const nameOf = (person) => (person ? (person.name ? `${person.name} (${person.id})` : person.id) : 'none found');
 
 function identityLines(view, check) {
@@ -900,9 +1233,7 @@ const embedSize = (embed) => (embed.title?.length ?? 0) + (embed.description?.le
   + (embed.fields ?? []).reduce((sum, field) => sum + field.name.length + field.value.length, 0);
 
 function reportMessage(view, check) {
-  const { score, label } = view.verdict;
-  const failed = view.checks.filter((item) => item.status === 'FAIL');
-  const review = view.checks.filter((item) => item.status === 'WARN');
+  const tier = TIERS[view.verdict.tier];
   const downloadDelay = Math.round((view.timing.downloaded - view.timing.issued) / 1000);
   const description = [
     ...identityLines(view, check),
@@ -910,45 +1241,36 @@ function reportMessage(view, check) {
   ].join('\n');
 
   const fields = [...flagField(view), ...programFields(view)];
-  if (review.length) fields.push({ name: `Review (${review.length})`, value: cut(review.map((item) => item.name).join(', '), 500) });
   const facts = Object.entries(view.facts).map(([key, value]) => `${key}: ${value}`);
   facts.push(`Admin: ${view.admin ? 'yes' : 'NO, checks incomplete'}`);
   fields.push({ name: 'System', value: cut(facts.join(' | '), 600) });
 
   const embeds = [{
-    title: cut(`${label} ${score}/100 \u00b7 ${check.player || view.roblox.current?.name || 'Unknown player'}`, 250),
+    title: cut(`${tier.title} \u00b7 ${check.player || view.roblox.current?.name || 'Unknown player'}`, 250),
     description: cut(description, 1500),
-    color: colorOf(label),
+    color: tier.color,
     fields,
-    footer: { text: `${check.id} \u00b7 PC check v${view.script.version || '?'} \u00b7 ${failed.length} failed, ${review.length} to review, ${view.checks.length} checks` },
+    footer: { text: `${check.id} \u00b7 PC check v${view.script.version || '?'} \u00b7 ${tally(view)}` },
     timestamp: new Date(view.timing.reported).toISOString(),
   }];
 
-  if (failed.length) {
+  if (view.judgement.evidence.length) {
     const room = Math.min(2600, EMBED_BUDGET - embedSize(embeds[0]) - 60);
-    let body = '';
-    for (const item of failed) {
-      const findings = [...new Map(item.lines.filter((line) => line.level === 'FAIL').map((line) => [line.text.toLowerCase(), line.text])).values()];
-      let block = `${item.name}\n` + findings.slice(0, 3).map((finding) => `  ${cut(finding, 170)}\n`).join('');
-      if (findings.length > 3) block += `  +${findings.length - 3} more in the log\n`;
-      if (body.length + block.length > room) { body += '...more in the log\n'; break; }
-      body += block;
-    }
-    embeds.push({ title: `Failed (${failed.length})`, description: '```text\n' + body + '```', color: colorOf(label) });
+    embeds.push({ title: 'Evidence', description: '```text\n' + evidenceText(view, room) + '\n```', color: tier.color });
   }
   return { embeds };
 }
 
 function liveMessage(view, check) {
-  const { score, label } = view.verdict;
+  const tier = TIERS[view.verdict.tier];
   const live = view.live;
   const recent = live.alerts.filter((entry) => entry.level !== 'INFO').slice(-12).map((entry) => `${entry.level}  ${entry.at ? entry.at + '  ' : ''}${cut(entry.text, 180)}`).join('\n');
   const clock = `${String(Math.floor(live.elapsed / 3600)).padStart(2, '0')}:${String(Math.floor(live.elapsed / 60) % 60).padStart(2, '0')}:${String(live.elapsed % 60).padStart(2, '0')}`;
   return {
     embeds: [{
-      title: cut(`Live monitor ${live.state} \u00b7 ${label} ${score}/100 \u00b7 ${check.player || view.roblox.current?.name || 'Unknown player'}`, 250),
+      title: cut(`Live monitor ${live.state} \u00b7 ${tier.title} \u00b7 ${check.player || view.roblox.current?.name || 'Unknown player'}`, 250),
       description: cut([...identityLines(view, check), '```text\n' + (cut(recent, 2400) || 'No suspicious activity so far.') + '\n```'].join('\n'), 3600),
-      color: live.state === 'RUNNING' ? 0x7aa2f7 : colorOf(label),
+      color: live.state === 'RUNNING' ? 0x7aa2f7 : tier.color,
       fields: [
         ...flagField(view),
         { name: 'Monitoring for', value: clock, inline: true },
@@ -961,12 +1283,13 @@ function liveMessage(view, check) {
 }
 
 function endedMessage(view, check) {
-  const { score, label } = view.verdict;
+  const tier = TIERS[view.verdict.tier];
+  const evidence = evidenceText(view, 1500);
   return {
     embeds: [{
-      title: cut(`Match finished \u00b7 ${label} ${score}/100 \u00b7 ${check.player || view.roblox.current?.name || 'Unknown player'}`, 250),
-      description: `${view.live.counts.fail} fail and ${view.live.counts.warn} warn alerts during the match. The full log is attached.`,
-      color: colorOf(label),
+      title: cut(`Match finished \u00b7 ${tier.title} \u00b7 ${check.player || view.roblox.current?.name || 'Unknown player'}`, 250),
+      description: `${view.live.counts.fail} fail and ${view.live.counts.warn} warn alerts during the match. The full log is attached.${evidence ? '\n```text\n' + evidence + '\n```' : ''}`,
+      color: tier.color,
       footer: { text: check.id },
       timestamp: new Date().toISOString(),
     }],
@@ -976,7 +1299,8 @@ function endedMessage(view, check) {
 function logHeader(view, check) {
   return [
     `Report ${check.id}  |  Player ${check.player || 'not given'}  |  ${check.tenant_name}`,
-    `Trust score: ${view.verdict.score}/100 (${view.verdict.label})`,
+    `Verdict: ${TIERS[view.verdict.tier].title} (${tally(view)})`,
+    ...view.judgement.evidence.map((item) => `Evidence [${item.grade}]: ${item.check}: ${item.text}${item.count > 1 ? ` (x${item.count})` : ''}`),
     `Roblox account: ${nameOf(view.roblox.current)}`,
     ...view.roblox.accounts.filter((account) => account.id !== view.roblox.current?.id).map((account) => `Other account: ${nameOf(account)} [${account.sources.join(', ')}]`),
     ...view.flags.map((item) => `Relay flag [${item.level}]: ${item.text}`),
@@ -1017,10 +1341,12 @@ function liveLog(view, check) {
 // Small helpers
 // ---------------------------------------------------------------------------------------------
 
-async function readJson(request) {
-  if (Number(request.headers.get('content-length') || 0) > 10_000) throw new Refused(413, 'too large');
+async function readJson(request, max = 10_000) {
+  if (Number(request.headers.get('content-length') || 0) > max) throw new Refused(413, 'too large');
   try {
-    const body = JSON.parse(await request.text());
+    const raw = await request.text();
+    if (raw.length > max) throw new Refused(413, 'too large');
+    const body = JSON.parse(raw);
     if (body && typeof body === 'object' && !Array.isArray(body)) return body;
   } catch {}
   throw new Refused(400, 'bad request');

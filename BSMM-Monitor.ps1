@@ -26,7 +26,7 @@ $script:Brand = @{
     Name    = 'Mieru'
     Product = 'Anti-Cheat'
     Mode    = 'Live monitor'
-    Version = '1.5.1'
+    Version = '1.6.0'
     Website = ''
 }
 
@@ -1113,16 +1113,90 @@ $script:MicrosoftShippedRoots = $script:MicrosoftCodeSigningRoots + @(
 )
 
 $script:AuthRootThumbprints = $null
+$script:RootList = $null
+$script:RootListRead = $false
 
 function Get-AuthRootThumbprints {
-    if ($null -ne $script:AuthRootThumbprints) { return $script:AuthRootThumbprints }
+    if ($null -ne $script:AuthRootThumbprints) { return , $script:AuthRootThumbprints }
     $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    try {
-        Get-ChildItem 'Cert:\LocalMachine\AuthRoot' -ErrorAction Stop | ForEach-Object { [void]$set.Add($_.Thumbprint) }
-    } catch {}
+    $list = Get-BsmmRootList
+    if ($list) {
+        foreach ($tp in $list) { [void]$set.Add($tp) }
+    } else {
+        try {
+            Get-ChildItem 'Cert:\LocalMachine\AuthRoot' -ErrorAction Stop | ForEach-Object { [void]$set.Add($_.Thumbprint) }
+        } catch {}
+    }
     foreach ($tp in $script:MicrosoftShippedRoots) { [void]$set.Add($tp) }
     $script:AuthRootThumbprints = $set
-    return $set
+    return , $set
+}
+
+function Read-BsmmDer {
+    param([byte[]]$Bytes, [int]$Offset, [int]$End)
+    if ($Offset -lt 0 -or $Offset + 2 -gt $End) { return $null }
+    $length = [int]$Bytes[$Offset + 1]
+    $at = $Offset + 2
+    if ($length -ge 0x80) {
+        $count = $length -band 0x7F
+        if ($count -lt 1 -or $count -gt 3 -or $at + $count -gt $End) { return $null }
+        $length = 0
+        for ($i = 0; $i -lt $count; $i++) { $length = ($length * 256) + $Bytes[$at + $i] }
+        $at += $count
+    }
+    if ($at + $length -gt $End) { return $null }
+    return @{ Tag = [int]$Bytes[$Offset]; Start = $at; Next = $at + $length; Length = $length }
+}
+
+function ConvertFrom-BsmmRootList {
+    param([byte[]]$Bytes)
+    $found = New-Object System.Collections.Generic.List[string]
+    if (-not $Bytes -or $Bytes.Length -lt 4) { return @() }
+    $top = Read-BsmmDer -Bytes $Bytes -Offset 0 -End $Bytes.Length
+    if (-not $top -or $top.Tag -ne 0x30) { return @() }
+    $at = $top.Start
+    while ($at -lt $top.Next) {
+        $item = Read-BsmmDer -Bytes $Bytes -Offset $at -End $top.Next
+        if (-not $item) { return @() }
+        $at = $item.Next
+        if ($item.Tag -ne 0x30) { continue }
+        $inner = $item.Start
+        while ($inner -lt $item.Next) {
+            $subject = Read-BsmmDer -Bytes $Bytes -Offset $inner -End $item.Next
+            if (-not $subject -or $subject.Tag -ne 0x30) { break }
+            $inner = $subject.Next
+            $id = Read-BsmmDer -Bytes $Bytes -Offset $subject.Start -End $subject.Next
+            if (-not $id -or $id.Tag -ne 0x04 -or $id.Length -ne 20) { break }
+            $found.Add([BitConverter]::ToString($Bytes, $id.Start, 20).Replace('-', ''))
+        }
+    }
+    return $found.ToArray()
+}
+
+function Get-BsmmRootList {
+    if ($script:RootListRead) { if ($script:RootList) { return , $script:RootList }; return $null }
+    $script:RootListRead = $true
+    try {
+        Add-Type -AssemblyName System.Security -ErrorAction Stop
+        $raw = [byte[]](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\AutoUpdate' -Name EncodedCtl -ErrorAction Stop)
+        $cms = New-Object System.Security.Cryptography.Pkcs.SignedCms
+        $cms.Decode($raw)
+        $cms.CheckSignature($true)
+        $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+        $chain.ChainPolicy.RevocationMode = 'NoCheck'
+        $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
+        if (-not $chain.Build($cms.SignerInfos[0].Certificate)) { return $null }
+        $root = [string]$chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint
+        if ($script:MicrosoftCodeSigningRoots -notcontains $root) { return $null }
+        $ids = @(ConvertFrom-BsmmRootList -Bytes $cms.ContentInfo.Content)
+        if ($ids.Count -lt 50) { return $null }
+        $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($id in $ids) { [void]$set.Add($id) }
+        $script:RootList = $set
+        return , $set
+    } catch {
+        return $null
+    }
 }
 
 function Test-UserInstalledRootThumbprint {
@@ -2285,23 +2359,25 @@ function Get-MainCplProcessHits {
     return $messages
 }
 
-$script:CheatKeywords = @(
-    'matcha', 'isabelle', 'severe', 'aegis', 'potassium', 'lattice', 'spectre', 'matrix', 'clarity', 'loader', 'photon', 'valex', 'aimmy',
-    'keyauth', 'xeno', 'melatonin', 'evolve', 'serotonin', 'ghostify', 'dx9ware', 'unicore', 'lumen', 'monolith', 'skript',
-    'ntfsdump', 'atlanta', 'eulen', 'hammafia', 'redengine', 'susano', 'bypass', 'volt', 'fleasion',
-    'wave', 'seliware', 'sirhurt', 'swift', 'solara', 'synapsex', 'synapse x', 'synapse z', 'synapsez', 'krnl',
-    'fluxus', 'arceus', 'jjsploit', 'wearedevs', 'macsploit', 'hydrogen', 'vegax', 'vega x', 'scriptware',
-    'script-ware', 'nihon', 'zenith', 'velocity', 'valyse', 'nezur', 'ronix', 'celery', 'cryptic', 'trigon',
-    'oxygen', 'elysian', 'protosmasher', 'calamari', 'bunni', 'zorara', 'awpgg',
-    'cheatengine', 'cheat engine', 'extremeinjector', 'injector', 'executor', 'aimbot', 'triggerbot', 'wallhack'
-)
+$script:Rules = Microsoft.PowerShell.Utility\Get-Variable -Name BsmmRules -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+Microsoft.PowerShell.Utility\Remove-Variable -Name BsmmRules -Scope Global -Force -ErrorAction SilentlyContinue
 
-$script:FolderOnlyKeywords = @('map')
+function Get-BsmmRuleList {
+    param([string]$Name)
+    if (-not ($script:Rules -is [hashtable])) { return @() }
+    return @(@($script:Rules[$Name]) | Where-Object { $_ -is [string] -and $_ } | ForEach-Object { $_.ToLower() })
+}
 
-$script:TokenOnlyKeywords = @('loader', 'wave', 'swift', 'hydrogen', 'zenith', 'velocity', 'oxygen', 'cryptic', 'celery', 'nihon', 'trigon', 'aegis', 'injector', 'executor', 'bunni',
-    'photon', 'evolve', 'matrix', 'clarity', 'spectre', 'severe', 'lumen', 'monolith', 'lattice', 'atlanta')
+function Get-BsmmRuleText {
+    param([string]$Name, [string]$Default = '')
+    if (($script:Rules -is [hashtable]) -and ($script:Rules[$Name] -is [string]) -and $script:Rules[$Name]) { return [string]$script:Rules[$Name] }
+    return $Default
+}
 
-$script:KeywordBenignPattern = '(?i)\\(SystemApps|WindowsApps|Packages)\\MicrosoftWindows\.Client\.Photon.*|Photon ?(Engine|Unity|Voice|Server|Realtime)[^\\]*|SpectreClient[^\\]*|voiceclarity[^\\]*|Microsoft\.?Clarity[^\\]*|Matrix ?Awakens[^\\]*'
+$script:CheatKeywords = @(Get-BsmmRuleList 'Keywords')
+$script:FolderOnlyKeywords = @(Get-BsmmRuleList 'FolderWords')
+$script:TokenOnlyKeywords = @(Get-BsmmRuleList 'TokenWords')
+$script:KeywordBenignPattern = '(?i)' + (Get-BsmmRuleText 'BenignPattern' '(?!)')
 
 function Test-KeywordTokenMatch {
     param(
@@ -2357,7 +2433,7 @@ function Get-MatchedCheatKeyword {
     )
 
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    if (-not (Get-BsmmKeywordRegex).IsMatch($Text) -and -not ($FolderName -and $Text -match '(?i)(^|[\\_\s\-\.])map($|[\\_\s\-\.])')) { return $null }
+    if (-not (Get-BsmmKeywordRegex).IsMatch($Text) -and -not ($FolderName -and @($script:FolderOnlyKeywords | Where-Object { Test-KeywordTokenMatch -Text $Text -Keyword $_ }).Count -gt 0)) { return $null }
     $Text = [regex]::Replace($Text, $script:KeywordBenignPattern, '_')
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     $lower = $Text.ToLower()
@@ -4325,8 +4401,12 @@ function Get-DnsCacheAlerts {
     } catch {
         return @('WARNING: Could not read DNS cache')
     }
+    $hosts = [string[]]@(Get-BsmmRuleList 'Hosts')
     foreach ($hostName in $entries) {
-        if (-not $hostName -or $hostName -match $script:DnsAllowlistPattern) { continue }
+        if (-not $hostName) { continue }
+        $listed = Get-BsmmListedHost -Name $hostName -Hosts $hosts
+        if ($listed) { $alerts += "FAILURE: DNS cache: this PC looked up a listed server [$listed] -> $hostName"; continue }
+        if ($hostName -match $script:DnsAllowlistPattern) { continue }
         $kw = Get-MatchedCheatKeyword -Text $hostName
         if ($kw) { $alerts += "WARNING: DNS cache entry [$kw] -> $hostName" }
     }
@@ -5919,7 +5999,7 @@ function Get-BsmmProgramHistory {
                 $info = $null
                 try { $info = [BSMM.Timeline]::Prefetch($file) } catch {}
                 if (-not $info -or -not $info.Exe) { continue }
-                $path = $info.Exe
+                $path = Resolve-BsmmBareProgram -Name $info.Exe
                 if ($info.Path) { $path = Resolve-BsmmDevicePath -Path $info.Path -Serials $serials -Volumes $volumes }
                 $prefetchPaths[[IO.Path]::GetFileName($file)] = $path
                 foreach ($time in $info.Times) { Add-BsmmRun -Runs $runs -Path $path -Time $time -Source 'prefetch' -Count $info.RunCount }
@@ -6002,7 +6082,7 @@ function Get-BsmmProgramHistory {
             $path = $exe
             if ($prefetchPaths.ContainsKey($file)) { $path = $prefetchPaths[$file] }
             elseif ($byLeaf.ContainsKey($exe.ToUpper())) { $path = $byLeaf[$exe.ToUpper()] }
-            elseif (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\$exe") -PathType Leaf) { continue }
+            elseif ((Resolve-BsmmBareProgram -Name $exe) -ne $exe) { continue }
             Add-BsmmRun -Runs $runs -Path $path -Time $write.Time -Source 'journal'
         }
     }
@@ -6120,10 +6200,20 @@ $script:ToolRules = @(
     @{ Kind = 'lag';      Label = 'NetBalancer';       Pattern = 'netbalancer' },
     @{ Kind = 'lag';      Label = 'Clumsy';            Pattern = '(^|\\)clumsy' },
     @{ Kind = 'lag';      Label = 'WinDivert';         Pattern = 'windivert' },
-    @{ Kind = 'lag';      Label = 'network cut tool';  Pattern = '(^|\\)netcut|tuxcut|selfishnet|wpe ?pro|packet ?editor' }
+    @{ Kind = 'lag';      Label = 'network cut tool';  Pattern = '(^|\\)netcut|tuxcut|selfishnet|wpe ?pro|packet ?editor' },
+    @{ Kind = 'remote';   Label = 'AnyDesk';           Pattern = 'anydesk' },
+    @{ Kind = 'remote';   Label = 'TeamViewer';        Pattern = 'teamviewer' },
+    @{ Kind = 'remote';   Label = 'Parsec';            Pattern = '(^|\\)parsec' },
+    @{ Kind = 'remote';   Label = 'RustDesk';          Pattern = 'rustdesk' },
+    @{ Kind = 'remote';   Label = 'Chrome Remote Desktop'; Pattern = 'chrome remote desktop|remoting_host|chromoting' },
+    @{ Kind = 'remote';   Label = 'Sunshine';          Pattern = '(^|\\)sunshine(\.exe|service|svc)?$|\\sunshine\\sunshine' },
+    @{ Kind = 'remote';   Label = 'Moonlight';         Pattern = '(^|\\)moonlight( game streaming)?(\.exe)?$|moonlight game streaming' },
+    @{ Kind = 'remote';   Label = 'VNC';               Pattern = 'tightvnc|realvnc|ultravnc|tigervnc|(^|\\)(winvnc|tvnserver|vncserver|vncviewer)' },
+    @{ Kind = 'remote';   Label = 'Splashtop';         Pattern = 'splashtop' },
+    @{ Kind = 'remote';   Label = 'remote-control tool'; Pattern = 'hoptodesk|nomachine|(^|\\)dwagent|remote utilities|(^|\\)rutserv|(^|\\)quickassist|supremo|ammyy|(^|\\)radmin' }
 )
 $script:ToolRegex = New-Object System.Text.RegularExpressions.Regex (('(?i)' + (($script:ToolRules | ForEach-Object { $_.Pattern }) -join '|')), [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:ToolKindNames = @{ emulator = 'Android emulator'; sandbox = 'Sandbox / freeze tool'; cleaner = 'Trace cleaner'; ccleaner = 'Cleanup tool'; lag = 'Lag / packet tool' }
+$script:ToolKindNames = @{ emulator = 'Android emulator'; sandbox = 'Sandbox / freeze tool'; cleaner = 'Trace cleaner'; ccleaner = 'Cleanup tool'; lag = 'Lag / packet tool'; remote = 'Remote-control tool' }
 $script:SoftwareInventory = $null
 
 function Get-BsmmToolMatch {
@@ -6610,6 +6700,743 @@ function Get-BsmmProgramHash {
     } catch { return '' }
 }
 
+function Limit-BsmmBuildPath {
+    param([string]$Path)
+    if (-not $Path) { return '' }
+    $text = $Path -replace '(?i)^[A-Z]:\\Users\\[^\\]+\\', ''
+    if ($text.Length -gt 80) {
+        $text = $text.Substring($text.Length - 80)
+        $cut = $text.IndexOf('\')
+        if ($cut -ge 0 -and $cut -lt $text.Length - 1) { $text = $text.Substring($cut + 1) }
+    }
+    return $text
+}
+
+$script:FileFacts = @{}
+
+function Get-BsmmFileFacts {
+    param([string]$Path)
+    if ($script:FileFacts.ContainsKey($Path)) { return $script:FileFacts[$Path] }
+    $info = $null
+    try { $info = New-Object System.IO.FileInfo $Path } catch { return $null }
+    if (-not $info.Exists) { return $null }
+    $facts = @{ path = (Limit-BsmmText (Protect-BsmmText $Path) 300); name = [string]$info.Name; size = [int64]$info.Length }
+    $trust = Get-BsmmFileTrust -Path $Path
+    $facts.chain = [string]$trust.Chain
+    if ($trust.Signer) { $facts.signer = Limit-BsmmText (Protect-BsmmText ([string]$trust.Signer)) 60 }
+    if ($trust.Thumb) { $facts.thumb = ([string]$trust.Thumb).ToLower() }
+    try {
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+        if ($version.CompanyName) { $facts.company = Limit-BsmmText (Protect-BsmmText $version.CompanyName.Trim()) 60 }
+        if ($version.OriginalFilename) { $facts.orig = Limit-BsmmText (Protect-BsmmText $version.OriginalFilename.Trim()) 80 }
+    } catch {}
+    if (Initialize-BsmmFacts) {
+        try {
+            $pe = [BSMM.Facts]::Read($Path, 48MB)
+            if ($pe.Ok) {
+                $facts.built = [int64]$pe.Built
+                $facts.import_count = [int]$pe.ImportCount
+                if ($pe.Imports) { $facts.imports = [string]$pe.Imports }
+                if ($pe.Pdb) { $facts.pdb = Protect-BsmmText (Limit-BsmmBuildPath $pe.Pdb) }
+            }
+        } catch {}
+    }
+    $known = $script:ProgramSignatures[$Path]
+    if ($known -and $known.hash) { $facts.hash = [string]$known.hash } else { $facts.hash = Get-BsmmProgramHash -Path $Path }
+    $script:FileFacts[$Path] = $facts
+    return $facts
+}
+
+function Get-BsmmFlaggedPaths {
+    param([array]$Results)
+    $found = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($result in @($Results)) {
+        foreach ($line in @($result.Lines)) {
+            if ($line -notlike 'FAILURE*' -and $line -notlike 'WARNING*') { continue }
+            foreach ($match in $script:FlaggedPathRegex.Matches([string]$line)) {
+                if ($found.Count -ge 200) { return @($found) }
+                [void]$found.Add($match.Value)
+            }
+        }
+    }
+    return @($found)
+}
+
+function Get-BsmmReportFiles {
+    param([array]$Results)
+    $paths = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in @(Get-BsmmFlaggedPaths -Results $Results)) { if ($seen.Add($path)) { $paths.Add($path) } }
+    foreach ($path in @($script:ProgramSignatures.Keys)) { if ($script:ProgramSignatures[$path].hash -and $seen.Add($path)) { $paths.Add($path) } }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $files = New-Object System.Collections.Generic.List[object]
+    foreach ($path in $paths) {
+        if ($files.Count -ge 300 -or $clock.Elapsed.TotalSeconds -gt 20) { break }
+        $facts = $null
+        try { $facts = Get-BsmmFileFacts -Path $path } catch {}
+        if ($facts -and $facts.hash) { $files.Add($facts) }
+    }
+    return $files.ToArray()
+}
+
+function Resolve-BsmmBareProgram {
+    param([string]$Name)
+    if (-not $Name -or $Name -match '[\\/:]') { return $Name }
+    foreach ($folder in @('System32', 'SysWOW64', '')) {
+        $candidate = [IO.Path]::Combine($env:SystemRoot, $folder, $Name)
+        if ([IO.File]::Exists($candidate)) { return $candidate }
+    }
+    return $Name
+}
+
+function ConvertFrom-BsmmCrashReport {
+    param([string]$Text)
+    if (-not $Text -or $Text -notmatch '(?m)^EventType=') { return $null }
+    $values = @{}
+    $modules = New-Object System.Collections.Generic.List[string]
+    foreach ($line in ($Text -split "`r?`n")) {
+        $cut = $line.IndexOf('=')
+        if ($cut -lt 1) { continue }
+        $key = $line.Substring(0, $cut)
+        $value = $line.Substring($cut + 1).Trim()
+        if ($key.StartsWith('LoadedModule[')) { if ($value -and $modules.Count -lt 400) { $modules.Add($value) } }
+        elseif (-not $values.ContainsKey($key)) { $values[$key] = $value }
+    }
+    $path = [string]$values['AppPath']
+    $app = [string]$values['Sig[0].Value']
+    if ($path) { $app = $path.Substring($path.LastIndexOf('\') + 1) }
+    if (-not $app) { return $null }
+    $time = $null
+    try { $time = [DateTime]::FromFileTimeUtc([int64]$values['EventTime']) } catch {}
+    return @{ App = $app; Path = $path; Fault = [string]$values['Sig[3].Value']; Modules = $modules.ToArray(); Time = $time }
+}
+
+function Get-BsmmCrashAlerts {
+    param([array]$Reports, [scriptblock]$Trust = { param($file) Get-BsmmFileTrust -Path $file })
+    $alerts = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $read = 0
+    foreach ($report in @($Reports)) {
+        if (-not $report) { continue }
+        $read++
+        $when = 'an unknown date'
+        if ($report.Time) { $when = Get-Date ([datetime]$report.Time).ToLocalTime() -Format 'yyyy-MM-dd HH:mm' }
+        $program = [string]$report.Path
+        if (-not $program) { $program = [string]$report.App }
+        $kw = Get-BsmmCheatKeywordFast -Text $program
+        if ($kw) {
+            if ($seen.Add("ran|$program")) { $alerts.Add("FAILURE: Crash report: [$kw] crashed on $when -> $program") }
+            continue
+        }
+        if ($report.App -notmatch '(?i)^RobloxPlayer' -or -not $report.Path) { continue }
+        $own = [IO.Path]::GetDirectoryName($report.Path) + '\'
+        foreach ($module in @($report.Modules)) {
+            if ($module -notmatch '^[A-Za-z]:\\' -or $module.StartsWith($own, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ((Get-BsmmFileZone -Path $module) -ne 'user' -or -not $seen.Add("in|$module")) { continue }
+            $kw = Get-BsmmCheatKeywordFast -Text $module
+            if ($kw) { $alerts.Add("FAILURE: Roblox crashed on $when with [$kw] inside it -> $module"); continue }
+            if ((& $Trust $module).State -eq 'signed') { continue }
+            $state = 'not properly signed'
+            if (-not [IO.File]::Exists($module)) { $state = 'deleted since' }
+            $alerts.Add("WARNING: Roblox crashed on $when with a file inside it that is not part of Roblox or Windows ($state) -> $module")
+        }
+    }
+    if ($alerts.Count -eq 0) { return @("SUCCESS: No crash on record points at a cheat ($read read)") }
+    return @($alerts | Select-Object -First 20)
+}
+
+function Get-CrashReportAlerts {
+    $reports = New-Object System.Collections.Generic.List[object]
+    $files = @(foreach ($base in @($env:ProgramData, $env:LOCALAPPDATA)) {
+        foreach ($kind in @('ReportArchive', 'ReportQueue')) {
+            Get-ChildItem -LiteralPath ([IO.Path]::Combine($base, 'Microsoft\Windows\WER', $kind)) -Filter 'Report.wer' -File -Recurse -Depth 1 -ErrorAction SilentlyContinue
+        }
+    })
+    foreach ($file in @($files | Sort-Object LastWriteTime -Descending | Select-Object -First 300)) {
+        if ($file.Length -gt 2MB) { continue }
+        try { $reports.Add((ConvertFrom-BsmmCrashReport -Text ([IO.File]::ReadAllText($file.FullName)))) } catch {}
+    }
+    try {
+        foreach ($record in @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 400 -ErrorAction Stop)) {
+            $values = @($record.Properties | ForEach-Object { [string]$_.Value })
+            if ($values.Count -lt 12 -or -not $values[10]) { continue }
+            $reports.Add(@{ App = $values[0]; Path = $values[10]; Fault = $values[3]; Modules = @($values[11]); Time = $record.TimeCreated })
+        }
+    } catch {}
+    $alerts = @(Get-BsmmCrashAlerts -Reports $reports.ToArray())
+    $off = 0
+    try { $off = [int](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Name Disabled -ErrorAction Stop) } catch {}
+    if ($off -eq 1) { $alerts += 'INFO: Windows crash reporting is switched off on this PC' }
+    return $alerts
+}
+
+function Test-BsmmRenamed {
+    param([string]$Name, [string]$Original)
+    if (-not $Name -or -not $Original) { return $false }
+    $now = ($Name.ToLower() -replace '\.(exe|dll|scr|sys|mui|bin|tmp)(?![a-z])', '') -replace '[^a-z]', ''
+    $then = ($Original.ToLower() -replace '\.(exe|dll|scr|sys|mui|bin|tmp)(?![a-z])', '') -replace '[^a-z]', ''
+    if ($now.Length -lt 3 -or $then.Length -lt 3) { return $false }
+    return (-not $now.Contains($then) -and -not $then.Contains($now))
+}
+
+function Get-BsmmSha1Head {
+    param([string]$Path, [int]$Bytes = 31457280)
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $buffer = New-Object byte[] ([int][Math]::Min([int64]$Bytes, $stream.Length))
+            $read = 0
+            while ($read -lt $buffer.Length) {
+                $got = $stream.Read($buffer, $read, $buffer.Length - $read)
+                if ($got -le 0) { break }
+                $read += $got
+            }
+            $sha = [System.Security.Cryptography.SHA1]::Create()
+            try { return (ConvertTo-BsmmHex $sha.ComputeHash($buffer, 0, $read)) } finally { $sha.Dispose() }
+        } finally { $stream.Dispose() }
+    } catch { return '' }
+}
+
+function Get-RenamedProgramAlerts {
+    $alerts = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $looked = 0
+    foreach ($run in @(Get-BsmmProgramHistory | Sort-Object Time -Descending)) {
+        if ($looked -ge 120 -or $alerts.Count -ge 10 -or $clock.Elapsed.TotalSeconds -gt 15) { break }
+        $path = [string]$run.Path
+        if ($path -notmatch '(?i)^[A-Z]:\\.+\.exe$' -or -not (Test-UntrustedUserProgramPath -Path $path) -or -not $seen.Add($path)) { continue }
+        if (-not [IO.File]::Exists($path) -or (Get-BsmmCheatKeywordFast -Text $path)) { continue }
+        $looked++
+        $leaf = [IO.Path]::GetFileName($path)
+        $original = ''
+        $project = ''
+        try { $original = ([string][Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename).Trim() } catch {}
+        try {
+            if ((Initialize-BsmmFacts) -and (New-Object System.IO.FileInfo $path).Length -le 48MB) { $project = Limit-BsmmBuildPath ([string][BSMM.Facts]::Read($path, 48MB).Pdb) }
+        } catch {}
+        $kw = $null
+        foreach ($built in @($original, $project)) {
+            if ($built) { $kw = Get-MatchedCheatKeyword -Text $built }
+            if ($kw) { break }
+        }
+        $renamed = Test-BsmmRenamed -Name $leaf -Original $original
+        if ((-not $kw -and -not $renamed) -or (Get-BsmmFileTrust -Path $path).State -eq 'signed') { continue }
+        if ($kw) { $alerts.Add("FAILURE: Renamed program: built as [$kw] but now called $leaf -> $path") }
+        else { $alerts.Add("WARNING: Renamed program: built as '$(Limit-BsmmText $original 60)' but now called $leaf (not properly signed) -> $path") }
+    }
+    if ($alerts.Count -eq 0) { return @("SUCCESS: No program that ran is hiding behind another name ($looked looked at)") }
+    return $alerts.ToArray()
+}
+
+function Get-BsmmPrefetchRecordAlerts {
+    param([array]$Files)
+    $alerts = New-Object System.Collections.Generic.List[string]
+    foreach ($file in @($Files)) {
+        $attributes = [IO.FileAttributes]$file.Attributes
+        if (($attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) { $alerts.Add("FAILURE: Launch record locked against updates (read-only) -> $($file.Name)") }
+        elseif (($attributes -band [IO.FileAttributes]::Hidden) -ne 0) { $alerts.Add("WARNING: Launch record hidden -> $($file.Name)") }
+        if ($alerts.Count -ge 15) { break }
+    }
+    return $alerts.ToArray()
+}
+
+function Get-BsmmDisguisedRunAlerts {
+    param([array]$Runs)
+    $alerts = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($run in @($Runs)) {
+        $path = [string]$run.Path
+        if ($path -notmatch '^[A-Za-z]:\\' -or -not $seen.Add($path)) { continue }
+        if (Test-MasqueradeProcessPath -ProcessName ([IO.Path]::GetFileName($path)) -ExecutablePath $path) {
+            $alerts.Add("WARNING: A program with a Windows program's name ran from outside Windows -> $path")
+            if ($alerts.Count -ge 10) { break }
+        }
+    }
+    return $alerts.ToArray()
+}
+
+function Get-LaunchRecordAlerts {
+    $alerts = @()
+    try {
+        $files = @([IO.Directory]::GetFiles((Join-Path $env:SystemRoot 'Prefetch'), '*.pf') | ForEach-Object { @{ Name = [IO.Path]::GetFileName($_); Attributes = [IO.File]::GetAttributes($_) } })
+        $alerts += @(Get-BsmmPrefetchRecordAlerts -Files $files)
+    } catch {}
+    $alerts += @(Get-BsmmDisguisedRunAlerts -Runs @(Get-BsmmProgramHistory))
+    if ($alerts.Count -eq 0) { return @('SUCCESS: Launch records are not locked or hidden, and no program ran under a borrowed Windows name') }
+    return $alerts
+}
+
+function Get-BsmmDriveNames {
+    param([string]$Root, [int]$Depth = 2, [int]$Max = 4000)
+    $found = New-Object System.Collections.Generic.List[string]
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue(@($Root, 0))
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($queue.Count -gt 0 -and $found.Count -lt $Max -and $clock.Elapsed.TotalSeconds -lt 4) {
+        $item = $queue.Dequeue()
+        try {
+            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($item[0])) {
+                if ($found.Count -ge $Max) { break }
+                $found.Add($entry)
+                if ($item[1] -lt $Depth -and $entry -notmatch '(?i)\\(\$RECYCLE\.BIN|System Volume Information)$' -and [IO.Directory]::Exists($entry)) { $queue.Enqueue(@($entry, ($item[1] + 1))) }
+            }
+        } catch {}
+    }
+    return $found.ToArray()
+}
+
+function Get-OtherDriveAlerts {
+    $drives = @()
+    try { $drives = @(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -in @(2, 3) -and $_.DeviceID -and $_.DeviceID -ne $env:SystemDrive }) } catch { return @('WARNING: Could not list the drives of this PC') }
+    if ($drives.Count -eq 0) { return @('SUCCESS: This PC has no other drive to look at') }
+    $alerts = New-Object System.Collections.Generic.List[string]
+    $engine = (Test-Admin) -and (Initialize-BsmmForensics)
+    $exts = [string[]]@('.exe', '.dll', '.sys', '.lua', '.luau', '.ahk', '.bat', '.ps1')
+    $journals = 0
+    foreach ($disk in @($drives | Select-Object -First 8)) {
+        $drive = [string]$disk.DeviceID
+        $kind = 'second drive'
+        if ([int]$disk.DriveType -eq 2) { $kind = 'removable drive' }
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $hits = New-Object System.Collections.Generic.List[object]
+        if ($engine -and [string]$disk.FileSystem -eq 'NTFS') {
+            $info = New-Object BSMM.UsnInfo
+            try {
+                foreach ($entry in [BSMM.Forensics]::ReadUsn($drive, 64MB, $exts, [string[]]@('autoexec'), (Get-Date).AddDays(-30), '', $info)) {
+                    $kw = Get-BsmmCheatKeywordFast $entry.Path
+                    if (-not $kw -or -not $seen.Add($entry.Path)) { continue }
+                    $action = 'changed'
+                    if (($entry.Reason -band 0x200) -ne 0) { $action = 'deleted' } elseif (($entry.Reason -band 0x100) -ne 0) { $action = 'created' }
+                    $hits.Add([pscustomobject]@{ Kw = $kw; Path = $entry.Path; Extra = " $action $(Get-Date $entry.Time -Format 'MM-dd HH:mm')" })
+                }
+                if ($info.Ok) { $journals++ }
+            } catch {}
+        }
+        Add-BsmmGroupedHits -Alerts $alerts -Level 'FAILURE' -Label "Journal of the $kind ${drive}" -Hits $hits
+        $onDisk = New-Object System.Collections.Generic.List[object]
+        foreach ($entry in @(Get-BsmmDriveNames -Root ($drive + '\'))) {
+            $kw = Get-BsmmCheatKeywordFast $entry
+            if ($kw -and $seen.Add($entry)) { $onDisk.Add([pscustomobject]@{ Kw = $kw; Path = $entry; Extra = '' }) }
+        }
+        Add-BsmmGroupedHits -Alerts $alerts -Level 'FAILURE' -Label "On the $kind ${drive}" -Hits $onDisk
+    }
+    $alerts.Add("INFO: Looked at $($drives.Count) other drive(s), $journals with a change journal")
+    if (-not ($alerts | Where-Object { $_ -like 'FAILURE*' -or $_ -like 'WARNING*' })) { $alerts.Insert(0, 'SUCCESS: Nothing on the other drives points at a cheat') }
+    return @($alerts | Select-Object -First 30)
+}
+
+function Get-BsmmStorageHistory {
+    $devices = New-Object System.Collections.Generic.List[object]
+    $properties = 'Properties\{83da6326-97a6-4088-9453-a1923f573b29}'
+    try {
+        $root = Open-LocalMachineRegistryKey -SubKeyPath 'SYSTEM\CurrentControlSet\Enum\USBSTOR'
+        if (-not $root) { return @() }
+        foreach ($model in $root.GetSubKeyNames()) {
+            $modelKey = $root.OpenSubKey($model)
+            if (-not $modelKey) { continue }
+            foreach ($instance in $modelKey.GetSubKeyNames()) {
+                $instanceKey = $modelKey.OpenSubKey($instance)
+                if (-not $instanceKey) { continue }
+                $times = @{ '0066' = [int64]0; '0067' = [int64]0 }
+                foreach ($id in @('0066', '0067')) {
+                    $timeKey = $null
+                    try { $timeKey = $instanceKey.OpenSubKey("$properties\$id") } catch {}
+                    if (-not $timeKey) { continue }
+                    $at = Convert-RegistryFileTime -Raw ($timeKey.GetValue(''))
+                    $timeKey.Close()
+                    if ($at) { $times[$id] = [int64](Get-BsmmUnix $at) }
+                }
+                $label = [string]$instanceKey.GetValue('FriendlyName')
+                if (-not $label) { $label = ($model -replace '(?i)^Disk&', '') -replace '&', ' ' }
+                $instanceKey.Close()
+                if ($times['0066'] -or $times['0067']) { $devices.Add(@{ name = (Limit-BsmmText (Protect-BsmmText $label) 60); connected = $times['0066']; removed = $times['0067'] }) }
+            }
+            $modelKey.Close()
+        }
+        $root.Close()
+    } catch {}
+    return @($devices | Sort-Object { [Math]::Max($_.connected, $_.removed) } -Descending | Select-Object -First 40)
+}
+
+function Get-BsmmListedHost {
+    param([string]$Name, [string[]]$Hosts)
+    $text = ([string]$Name).Trim().TrimEnd('.').ToLower()
+    if (-not $text) { return $null }
+    foreach ($listed in @($Hosts)) {
+        if ($listed -and ($text -eq $listed -or $text.EndsWith('.' + $listed))) { return $listed }
+    }
+    return $null
+}
+
+function Get-LockedFileAlerts {
+    if (-not (Test-Admin)) { return @('INFO: Unreadable program files are only looked for with administrator rights') }
+    $alerts = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $looked = 0
+    foreach ($run in @(Get-BsmmProgramHistory | Sort-Object Time -Descending)) {
+        if ($looked -ge 400 -or $alerts.Count -ge 10) { break }
+        $path = [string]$run.Path
+        if ($path -notmatch '(?i)^[A-Z]:\\.+\.(exe|dll)$' -or (Get-BsmmFileZone -Path $path) -ne 'user' -or -not $seen.Add($path)) { continue }
+        if (-not [IO.File]::Exists($path)) { continue }
+        $looked++
+        try { ([IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))).Dispose() }
+        catch [UnauthorizedAccessException] { $alerts.Add("WARNING: Program file is locked against reading, even for an administrator -> $path") }
+        catch {}
+    }
+    if ($alerts.Count -eq 0) { return @("SUCCESS: Every program that ran can be read ($looked looked at)") }
+    return $alerts.ToArray()
+}
+
+function ConvertFrom-BsmmShellItem {
+    param([byte[]]$Bytes)
+    if (-not $Bytes -or $Bytes.Length -lt 6) { return '' }
+    $kind = $Bytes[2] -band 0x70
+    if ($kind -eq 0x20) {
+        $end = [Array]::IndexOf($Bytes, [byte]0, 3)
+        if ($end -lt 0) { $end = $Bytes.Length }
+        return ([Text.Encoding]::ASCII.GetString($Bytes, 3, $end - 3)).TrimEnd('\')
+    }
+    if ($kind -ne 0x30 -or $Bytes.Length -lt 16) { return '' }
+    for ($i = 14; $i + 4 -le $Bytes.Length; $i++) {
+        if ($Bytes[$i] -ne 4 -or $Bytes[$i + 1] -ne 0 -or $Bytes[$i + 2] -ne 0xEF -or $Bytes[$i + 3] -ne 0xBE) { continue }
+        $version = [BitConverter]::ToUInt16($Bytes, $i - 2)
+        $offset = 20
+        if ($version -ge 9) { $offset = 46 } elseif ($version -ge 8) { $offset = 42 } elseif ($version -ge 7) { $offset = 38 }
+        $at = $i - 4 + $offset
+        $end = $at
+        while ($end + 1 -lt $Bytes.Length -and ($Bytes[$end] -ne 0 -or $Bytes[$end + 1] -ne 0)) { $end += 2 }
+        if ($end -gt $at) { return [Text.Encoding]::Unicode.GetString($Bytes, $at, $end - $at) }
+        break
+    }
+    $end = [Array]::IndexOf($Bytes, [byte]0, 14)
+    if ($end -gt 14) { return [Text.Encoding]::ASCII.GetString($Bytes, 14, $end - 14) }
+    return ''
+}
+
+function Get-BsmmOpenedFolders {
+    $folders = New-Object System.Collections.Generic.List[string]
+    $root = $null
+    try { $root = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU') } catch {}
+    if (-not $root) { return @() }
+    $stack = New-Object System.Collections.Stack
+    $stack.Push(@($root, '', 0))
+    while ($stack.Count -gt 0 -and $folders.Count -lt 5000) {
+        $item = $stack.Pop()
+        $key = $item[0]
+        try {
+            foreach ($name in $key.GetValueNames()) {
+                if ($name -notmatch '^\d+$') { continue }
+                $raw = $key.GetValue($name)
+                if ($raw -isnot [byte[]]) { continue }
+                $part = ConvertFrom-BsmmShellItem -Bytes $raw
+                $path = [string]$item[1]
+                if ($part) {
+                    if ($path) { $path = "$path\$part" } else { $path = $part }
+                    $folders.Add($path)
+                }
+                if ($item[2] -lt 12) {
+                    $child = $key.OpenSubKey($name)
+                    if ($child) { $stack.Push(@($child, $path, ($item[2] + 1))) }
+                }
+            }
+        } catch {}
+        $key.Close()
+    }
+    return $folders.ToArray()
+}
+
+function Get-BsmmOpenedFolderAlerts {
+    param([string[]]$Folders)
+    $alerts = New-Object System.Collections.Generic.List[string]
+    $reported = New-Object System.Collections.Generic.List[string]
+    foreach ($folder in @(@($Folders) | Where-Object { $_ } | Sort-Object Length)) {
+        $kw = Get-BsmmCheatKeywordFast -Text $folder
+        if (-not $kw) { continue }
+        if (@($reported | Where-Object { $folder -ieq $_ -or $folder.StartsWith($_ + '\', [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { continue }
+        $reported.Add($folder)
+        $state = ''
+        if ($folder -match '^[A-Za-z]:\\') {
+            $state = ' (still there)'
+            if (-not [IO.Directory]::Exists($folder.Substring(0, 3))) { $state = ' (drive not connected)' }
+            elseif (-not [IO.Directory]::Exists($folder) -and -not [IO.File]::Exists($folder)) { $state = ' (deleted since)' }
+        }
+        $alerts.Add("FAILURE: Folder opened in Explorer [$kw]$state -> $folder")
+        if ($alerts.Count -ge 15) { break }
+    }
+    return $alerts.ToArray()
+}
+
+function Get-OpenedFolderAlerts {
+    $folders = @(Get-BsmmOpenedFolders)
+    $alerts = @(Get-BsmmOpenedFolderAlerts -Folders $folders)
+    if ($alerts.Count -eq 0) { return @("SUCCESS: No folder opened in Explorer points at a cheat ($($folders.Count) on record)") }
+    return $alerts
+}
+
+function Get-BsmmBootEntryAlerts {
+    param([array]$Entries)
+    $alerts = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in @($Entries)) {
+        $path = [string]$entry.Path
+        if (-not $path) { continue }
+        $label = [string]$entry.Description
+        if (-not $label) { $label = 'unnamed' }
+        switch ([int64]$entry.Type) {
+            0x10100002 { if ($path -notmatch '(?i)^\\EFI\\Microsoft\\Boot\\bootmgfw\.efi$|^\\bootmgr$') { $alerts.Add("WARNING: Windows Boot Manager starts $path instead of the Windows boot file") } }
+            0x10200003 { if ($path -notmatch '(?i)\\system32\\(boot\\)?winload\.(efi|exe)$') { $alerts.Add("WARNING: Boot entry '$label' starts $path instead of the Windows loader") } }
+            0x10200004 { if ($path -notmatch '(?i)\\system32\\(boot\\)?winresume\.(efi|exe)$') { $alerts.Add("WARNING: Boot entry '$label' starts $path instead of the Windows loader") } }
+            0x101FFFFF { if ($path -notmatch '(?i)^\\EFI\\Microsoft\\Boot\\') { $alerts.Add("WARNING: Extra boot entry '$label' starts $path before Windows") } }
+            0x10400008 { $alerts.Add("WARNING: Extra boot entry '$label' starts $path before Windows") }
+        }
+    }
+    return $alerts.ToArray()
+}
+
+function Get-BootEntryAlerts {
+    if (-not (Test-Admin)) { return @('WARNING: Boot entries need administrator rights') }
+    $entries = New-Object System.Collections.Generic.List[object]
+    try {
+        $objects = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('BCD00000000\Objects')
+        if (-not $objects) { return @('WARNING: Could not read the boot entries') }
+        foreach ($id in $objects.GetSubKeyNames()) {
+            $entry = @{ Type = [int64]0; Path = ''; Description = '' }
+            $key = $objects.OpenSubKey("$id\Description")
+            if ($key) { $entry.Type = [int64]$key.GetValue('Type', 0); $key.Close() }
+            foreach ($element in @(@('12000002', 'Path'), @('12000004', 'Description'))) {
+                $key = $objects.OpenSubKey("$id\Elements\$($element[0])")
+                if ($key) { $entry[$element[1]] = [string]$key.GetValue('Element'); $key.Close() }
+            }
+            $entries.Add($entry)
+        }
+        $objects.Close()
+    } catch { return @('WARNING: Could not read the boot entries') }
+    $alerts = @(Get-BsmmBootEntryAlerts -Entries $entries.ToArray())
+    if ($alerts.Count -eq 0) { return @("SUCCESS: Nothing but Windows is set to start when this PC boots ($($entries.Count) boot records)") }
+    return $alerts
+}
+
+$script:ScriptLoggingLog = 'Microsoft-Windows-PowerShell/Operational'
+
+$script:ScriptLoggingPolicies = @(
+    @{ Label = 'machine, Windows PowerShell'; Hive = 'LocalMachine'; Path = 'SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' },
+    @{ Label = 'user, Windows PowerShell';    Hive = 'CurrentUser';  Path = 'SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' },
+    @{ Label = 'machine, PowerShell 7';       Hive = 'LocalMachine'; Path = 'SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging' },
+    @{ Label = 'user, PowerShell 7';          Hive = 'CurrentUser';  Path = 'SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging' }
+)
+
+$script:ScriptLoggingReport = @{ before = 'unknown'; on = $false }
+
+function Test-BsmmScriptLoggingCanary {
+    $token = 'mieru-' + [guid]::NewGuid().ToString('N')
+    $since = (Get-Date).AddSeconds(-5)
+    try { $null = & ([scriptblock]::Create("'$token'")) } catch { return $null }
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        try {
+            foreach ($record in @(Get-WinEvent -FilterHashtable @{ LogName = $script:ScriptLoggingLog; Id = 4104; StartTime = $since } -MaxEvents 200 -ErrorAction Stop)) {
+                if ($record.Properties.Count -gt 2 -and ([string]$record.Properties[2].Value).Contains($token)) { return $true }
+            }
+        } catch {
+            if ([string]$_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { return $null }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Get-BsmmScriptLoggingState {
+    $state = @{ Policies = @{}; Changed = $null; LogEnabled = $true; Size = [int64]0; Oldest = $null; Cleared = $null; Canary = $null }
+    foreach ($policy in $script:ScriptLoggingPolicies) {
+        try {
+            $hive = [string]$policy.Hive
+            $key = [Microsoft.Win32.Registry]::$hive.OpenSubKey($policy.Path)
+            if (-not $key) { continue }
+            $value = $key.GetValue('EnableScriptBlockLogging')
+            if ($null -ne $value) {
+                $state.Policies[$policy.Label] = [int]$value
+                if (Initialize-BsmmFacts) {
+                    $written = [BSMM.Facts]::KeyWritten($key)
+                    if ($written -gt [datetime]::MinValue -and (-not $state.Changed -or $written -gt $state.Changed)) { $state.Changed = $written }
+                }
+            }
+            $key.Close()
+        } catch {}
+    }
+    try {
+        $log = Get-WinEvent -ListLog $script:ScriptLoggingLog -ErrorAction Stop
+        $state.LogEnabled = [bool]$log.IsEnabled
+        $state.Size = [int64]$log.MaximumSizeInBytes
+    } catch {}
+    try { $state.Oldest = (Get-WinEvent -LogName $script:ScriptLoggingLog -Oldest -MaxEvents 1 -ErrorAction Stop).TimeCreated } catch {}
+    try {
+        foreach ($record in @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 104 } -MaxEvents 50 -ErrorAction Stop)) {
+            if (@($record.Properties | Where-Object { [string]$_.Value -match 'PowerShell' }).Count -gt 0) { $state.Cleared = $record.TimeCreated; break }
+        }
+    } catch {}
+    $effective = $state.Policies['machine, Windows PowerShell']
+    if ($null -eq $effective) { $effective = $state.Policies['user, Windows PowerShell'] }
+    $started = $null
+    try { $started = (Get-Process -Id $PID -ErrorAction Stop).StartTime } catch {}
+    if ($effective -eq 1 -and $state.LogEnabled -and $started -and $state.Changed -and $state.Changed -lt $started) { $state.Canary = Test-BsmmScriptLoggingCanary }
+    return $state
+}
+
+function Get-BsmmScriptLoggingAlerts {
+    param([hashtable]$State)
+    $alerts = New-Object System.Collections.Generic.List[string]
+    $off = @($State.Policies.Keys | Where-Object { $State.Policies[$_] -ne 1 } | Sort-Object)
+    $on = @($State.Policies.Keys | Where-Object { $State.Policies[$_] -eq 1 }).Count -gt 0
+    foreach ($label in $off) { $alerts.Add("FAILURE: PowerShell script logging is switched off by a policy ($label)") }
+    if (-not $State.LogEnabled) { $alerts.Add('FAILURE: The PowerShell log is switched off') }
+    if ($State.Cleared) { $alerts.Add("FAILURE: The PowerShell log was cleared on $(Get-Date $State.Cleared -Format 'yyyy-MM-dd HH:mm')") }
+    if ($on -and $State.Canary -eq $false) { $alerts.Add('FAILURE: PowerShell script logging is on, but what runs in this window is not being recorded') }
+    if ($alerts.Count -eq 0) {
+        if ($on) { $alerts.Add('SUCCESS: PowerShell script logging is on and recording') }
+        else { $alerts.Add('INFO: PowerShell script logging was not switched on before this check') }
+    }
+    if ($State.Changed) { $alerts.Add("INFO: The script logging setting was last changed on $(Get-Date $State.Changed -Format 'yyyy-MM-dd HH:mm')") }
+    if ($State.Oldest) { $alerts.Add("INFO: The PowerShell log reaches back to $(Get-Date $State.Oldest -Format 'yyyy-MM-dd HH:mm')") }
+    return $alerts.ToArray()
+}
+
+function Enable-BsmmScriptLogging {
+    param([hashtable]$State)
+    if (-not (Test-Admin)) { return $false }
+    try {
+        $paths = @('SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging')
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\PowerShellCore') { $paths += 'SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging' }
+        foreach ($path in $paths) {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($path)
+            if ([int]$key.GetValue('EnableScriptBlockLogging', 0) -ne 1) { $key.SetValue('EnableScriptBlockLogging', 1, [Microsoft.Win32.RegistryValueKind]::DWord) }
+            $key.Close()
+        }
+        if (-not $State.LogEnabled -or $State.Size -lt 128MB) {
+            & "$env:SystemRoot\System32\wevtutil.exe" sl $script:ScriptLoggingLog /e:true /ms:134217728 2>&1 | Out-Null
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Get-PowerShellLoggingAlerts {
+    $state = Get-BsmmScriptLoggingState
+    $alerts = @(Get-BsmmScriptLoggingAlerts -State $state)
+    $before = 'unset'
+    $machine = $state.Policies['machine, Windows PowerShell']
+    if ($null -ne $machine) { $before = 'off'; if ($machine -eq 1) { $before = 'on' } }
+    $script:ScriptLoggingReport = @{ before = $before; on = ($before -eq 'on') }
+    if (Enable-BsmmScriptLogging -State $state) {
+        $script:ScriptLoggingReport.on = $true
+        if ($before -ne 'on') { $alerts += 'INFO: PowerShell script logging has been switched on for future checks' }
+    }
+    return $alerts
+}
+
+function Get-RemoteControlAlerts {
+    $alerts = @(Get-BsmmToolAlerts -Kind 'remote' -Days 30)
+    if ($alerts.Count -eq 0) { return @('SUCCESS: No remote-control program found') }
+    return $alerts
+}
+
+function Get-BsmmCaptureCardAlerts {
+    param([array]$Devices)
+    $alerts = New-Object System.Collections.Generic.List[string]
+    foreach ($device in @($Devices)) {
+        $id = [string]$device.Id
+        $label = [string]$device.Name
+        if ($id -notmatch '(?i)VID_2935|VID_534D&PID_2109' -and $label -notmatch '(?i)game capture|cam link|live gamer|capture card|video capture|hdmi capture|ripsaw|magewell|hd60|4k60') { continue }
+        $short = ''
+        if ($id -match '(?i)VID_([0-9A-F]{4})&PID_([0-9A-F]{4})') { $short = " ($($matches[1].ToUpper()):$($matches[2].ToUpper()))" }
+        $alerts.Add("WARNING: Capture card connected (it sends this screen to another PC) -> $label$short")
+    }
+    return @($alerts | Select-Object -Unique)
+}
+
+function Get-CaptureCardAlerts {
+    $devices = @()
+    try { $devices = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { [string]$_.PNPClass -in @('Camera', 'Image', 'MEDIA') } | ForEach-Object { @{ Name = [string]$_.Name; Id = [string]$_.DeviceID } }) } catch { return @('WARNING: Could not list connected devices') }
+    $alerts = @(Get-BsmmCaptureCardAlerts -Devices $devices)
+    if ($alerts.Count -eq 0) { return @('SUCCESS: No capture card connected') }
+    return $alerts
+}
+
+function Get-BsmmVirtualInputAlerts {
+    param([string[]]$Devices)
+    $alerts = New-Object System.Collections.Generic.List[string]
+    foreach ($device in @($Devices)) {
+        $kind, $path = ([string]$device) -split '\|', 2
+        if ($kind -notin @('mouse', 'keyboard') -or -not $path) { continue }
+        $parts = @(($path -replace '^\\\\\?\\', '') -split '#')
+        if ($parts.Count -lt 2 -or $parts[1] -match '(?i)^RDP_(MOU|KBD)') { continue }
+        $short = "$($parts[0])#$($parts[1])"
+        $what = 'Mouse'
+        if ($kind -eq 'keyboard') { $what = 'Keyboard' }
+        if ($parts[0] -ieq 'ROOT' -or $parts[1] -match '(?i)vmulti|ttcv|tetherscript|vjoy|vigem|interception|virtualhid|kmclass') {
+            $alerts.Add("WARNING: $what made by software, with no hardware behind it -> $short")
+        } elseif ($parts[0] -ieq 'HID' -and $parts[1] -notmatch '(?i)VID[_&]|^ConvertedDevice|^\{' -and $parts[1] -cnotmatch '^[A-Z]{3,4}[0-9A-F]{3,4}(&|$)') {
+            $alerts.Add("INFO: $what added by a program -> $short")
+        }
+    }
+    return @($alerts | Select-Object -Unique)
+}
+
+function Get-VirtualInputAlerts {
+    if (-not (Initialize-BsmmFacts)) { return @() }
+    return @(Get-BsmmVirtualInputAlerts -Devices @([BSMM.InputWatch]::Devices()))
+}
+
+function Get-BsmmInputAlerts {
+    param([array]$Counts, [bool]$Touch = $false, [bool]$Remote = $false)
+    $moves = 0; $clicks = 0; $keys = 0
+    foreach ($count in @($Counts)) {
+        if ($count.Device) { continue }
+        $moves += [int]$count.Moves
+        $clicks += [int]$count.Clicks
+        $keys += [int]$count.Keys
+    }
+    $alerts = @()
+    if ($moves -ge 20 -or $clicks -ge 3) {
+        $level = 'FAILURE'
+        $why = ''
+        if ($Remote) { $level = 'WARNING'; $why = ' (a remote-control program is open, which also does this)' }
+        elseif ($Touch) { $level = 'WARNING'; $why = ' (this PC has a touchpad or touch screen, which can also do this)' }
+        $alerts += "${level}: Mouse input that no connected device produced while Roblox was in front: $moves moves, $clicks clicks in the last minute$why"
+    }
+    if ($keys -ge 5) { $alerts += "WARNING: Key presses that no connected keyboard produced while Roblox was in front: $keys in the last minute" }
+    return $alerts
+}
+
+function Test-BsmmTouchInput {
+    try {
+        foreach ($device in @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='HIDClass'" -ErrorAction Stop)) {
+            if (@($device.HardwareID) -match 'HID_DEVICE_UP:000D') { return $true }
+        }
+    } catch { return $true }
+    return $false
+}
+
+$script:InputWatchState = @{ Started = $false; Touch = $false; Clock = (New-Object System.Diagnostics.Stopwatch); LastAlert = [datetime]::MinValue }
+
+function Get-LiveInputAlerts {
+    $state = $script:InputWatchState
+    if (-not $state.Started) {
+        $state.Started = $true
+        if (-not (Initialize-BsmmFacts) -or -not [BSMM.InputWatch]::Start()) { return @('INFO: Mouse and keyboard input could not be watched on this PC') }
+        $state.Touch = Test-BsmmTouchInput
+        $state.Clock.Start()
+        return @(Get-VirtualInputAlerts)
+    }
+    if (-not [BSMM.InputWatch]::Running) { return @() }
+    $pids = [int[]]@(Get-Process -Name RobloxPlayerBeta -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    [BSMM.InputWatch]::SetTargets($pids)
+    if ($state.Clock.Elapsed.TotalSeconds -lt 60) { return @() }
+    $state.Clock.Restart()
+    $remote = ($env:SESSIONNAME -match '^RDP-') -or (@(Get-LiveToolAlerts | Where-Object { $_ -like '*Remote-control tool*' }).Count -gt 0)
+    $alerts = @(Get-BsmmInputAlerts -Counts @([BSMM.InputWatch]::Take()) -Touch $state.Touch -Remote $remote)
+    if ($alerts.Count -eq 0 -or ((Get-Date) - $state.LastAlert).TotalMinutes -lt 5) { return @() }
+    $state.LastAlert = Get-Date
+    return $alerts
+}
+
 $script:ImGuiIgnorePaths = '(?i)\\(steamapps|Program Files( \(x86\))?|WindowsApps|Epic Games|Riot Games)\\'
 $script:ImGuiHotPaths = '(?i)\\AppData\\Local\\(Roblox|Bloxstrap|Fishstrap)\\|\\Roblox\\Versions\\'
 
@@ -6778,6 +7605,9 @@ function Get-BsmmReportBody {
         programs = @(Get-BsmmProgramRuns)
         loaded   = $script:LoadedReport.ToArray()
     }
+    $body.files = @(Get-BsmmReportFiles -Results $Results)
+    $body.devices = @(Get-BsmmStorageHistory)
+    $body.logging = $script:ScriptLoggingReport
     $body.clock = Get-BsmmUnix
     return $body
 }
@@ -7402,6 +8232,7 @@ function Get-BsmmKeywordRegex {
     $parts = @()
     if ($sub.Count -gt 0) { $parts += '(?:' + ($sub -join '|') + ')' }
     if ($tok.Count -gt 0) { $parts += '(?:^|[\\_\s\-\.])(?:' + ($tok -join '|') + ')(?:$|[\\_\s\-\.])' }
+    if ($parts.Count -eq 0) { $parts += '(?!)' }
     $script:KeywordRegex = New-Object System.Text.RegularExpressions.Regex (('(?i)' + ($parts -join '|')), [System.Text.RegularExpressions.RegexOptions]::Compiled)
     return $script:KeywordRegex
 }
@@ -7877,6 +8708,8 @@ function Get-LongTermHistoryAlerts {
     $amHits = New-Object System.Collections.Generic.List[object]
     $srHits = New-Object System.Collections.Generic.List[object]
     $mpHits = New-Object System.Collections.Generic.List[object]
+    $swapped = New-Object System.Collections.Generic.List[string]
+    $swapClock = New-Object System.Diagnostics.Stopwatch
     $work = Join-Path $env:TEMP ('BSMM_hist_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     try {
@@ -7894,8 +8727,20 @@ function Get-LongTermHistoryAlerts {
                             $path = [string]$k.GetValue('LowerCaseLongPath')
                             $link = [string]$k.GetValue('LinkDate')
                             $sha1 = [string]$k.GetValue('FileId')
+                            $size = [int64]0
+                            try { $size = [int64]$k.GetValue('Size', 0) } catch {}
                             $k.Close()
                             $count++
+                            if ($swapped.Count -lt 5 -and $sha1.Length -eq 44 -and $path -match '\.exe$' -and (Test-UntrustedUserProgramPath -Path $path) -and [IO.File]::Exists($path)) {
+                                $same = $true
+                                if ($size -gt 0) { $same = ($size -eq (New-Object System.IO.FileInfo $path).Length) }
+                                if ($same -and $swapClock.Elapsed.TotalSeconds -lt 5) {
+                                    $swapClock.Start()
+                                    $same = ((Get-BsmmSha1Head -Path $path) -in @('', $sha1.Substring(4)))
+                                    $swapClock.Stop()
+                                }
+                                if (-not $same -and (Get-BsmmFileTrust -Path $path).State -ne 'signed') { $swapped.Add($path) }
+                            }
                             $kw = Get-BsmmCheatKeywordFast $path
                             if ($kw -and $seen.Add($path)) {
                                 $extra = " built $link"
@@ -7906,6 +8751,7 @@ function Get-LongTermHistoryAlerts {
                         $inv.Close()
                     }
                     Add-BsmmGroupedHits -Alerts $alerts -Level 'FAILURE' -Label 'Amcache: ran' -Hits $amHits
+                    foreach ($path in $swapped) { $alerts.Add("WARNING: Amcache: this program file is not the one Windows recorded here (replaced since) -> $path") }
                     $alerts.Add("INFO: Amcache: $count programs on record")
                 } finally { $hive.Close() }
             } else { $alerts.Add("INFO: Amcache copy could not be opened (error $([BSMM.Forensics]::LastHiveError))") }
@@ -8388,9 +9234,360 @@ function Initialize-BsmmInspect {
     catch { $script:BsmmInspectError = $_.Exception.Message; return $false }
 }
 
+function Initialize-BsmmFacts {
+    if ('BSMM.Facts' -as [type]) { return $true }
+    try { Add-Type -TypeDefinition $script:BsmmFactsSource -ErrorAction Stop; return $true }
+    catch { $script:BsmmFactsError = $_.Exception.Message; return $false }
+}
+
 $script:LeakedCertSerials = @('43BB437D609866286DD839E1D00309F5', '14781BC862E8DC503A559346F5DCC518')
 $script:TrustedSignerPattern = '(?i)^(Roblox Corporation|Microsoft Corporation|Microsoft Windows|NVIDIA Corporation|Advanced Micro Devices|Intel Corporation|Valve|Discord Inc\.|Riot Games|Epic Games|Google LLC|Logitech|Razer)'
 $script:ImpersonatedSignerPattern = '(?i)(Roblox|Microsoft|NVIDIA|Valve|Discord|Riot|Epic Games|Google|Intel|AMD|Advanced Micro|Take-Two|Rockstar|Activision|Ubisoft|Electronic Arts|Blizzard|Bungie|Ubisoft)'
+
+$script:BsmmFactsSource = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace BSMM
+{
+    public class PeFacts
+    {
+        public bool Ok;
+        public long Built;
+        public string Pdb = "";
+        public int ImportCount;
+        public string Imports = "";
+    }
+
+    public static class Facts
+    {
+        static uint U32(byte[] b, long o) { return o >= 0 && o + 4 <= b.Length ? BitConverter.ToUInt32(b, (int)o) : 0; }
+        static ushort U16(byte[] b, long o) { return o >= 0 && o + 2 <= b.Length ? BitConverter.ToUInt16(b, (int)o) : (ushort)0; }
+
+        static long Offset(byte[] b, long sections, int count, uint rva)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                long s = sections + i * 40;
+                uint virtualSize = U32(b, s + 8), address = U32(b, s + 12), rawSize = U32(b, s + 16), raw = U32(b, s + 20);
+                uint span = Math.Max(virtualSize, rawSize);
+                if (rva >= address && rva - address < span) return (long)raw + (rva - address);
+            }
+            return -1;
+        }
+
+        static string Text(byte[] b, long o, int max)
+        {
+            if (o < 0 || o >= b.Length) return "";
+            int n = 0;
+            while (n < max && o + n < b.Length && b[o + n] != 0) n++;
+            return Encoding.UTF8.GetString(b, (int)o, n);
+        }
+
+        public static PeFacts Parse(byte[] b)
+        {
+            PeFacts f = new PeFacts();
+            if (b == null || b.Length < 0x100 || b[0] != 0x4D || b[1] != 0x5A) return f;
+            long pe = U32(b, 0x3C);
+            if (pe <= 0 || pe + 0x108 > b.Length || U32(b, pe) != 0x4550) return f;
+            int count = Math.Min((int)U16(b, pe + 6), 96);
+            f.Built = U32(b, pe + 8);
+            long opt = pe + 24;
+            bool wide = U16(b, opt) == 0x20B;
+            long dirs = opt + (wide ? 112 : 96);
+            long sections = opt + U16(b, pe + 20);
+            f.Ok = true;
+
+            uint importRva = U32(b, dirs + 8);
+            long table = importRva == 0 ? -1 : Offset(b, sections, count, importRva);
+            if (table >= 0)
+            {
+                List<string> names = new List<string>();
+                for (int d = 0; d < 400 && names.Count < 6000; d++)
+                {
+                    long entry = table + d * 20;
+                    uint lookup = U32(b, entry), nameRva = U32(b, entry + 12), thunks = U32(b, entry + 16);
+                    if (nameRva == 0 && thunks == 0) break;
+                    string dll = Text(b, Offset(b, sections, count, nameRva), 128).ToLowerInvariant();
+                    int dot = dll.LastIndexOf('.');
+                    if (dot > 0) dll = dll.Substring(0, dot);
+                    long list = Offset(b, sections, count, lookup != 0 ? lookup : thunks);
+                    if (list < 0) continue;
+                    int step = wide ? 8 : 4;
+                    for (int i = 0; i < 4000 && names.Count < 6000; i++)
+                    {
+                        long at = list + i * step;
+                        if (at + step > b.Length) break;
+                        ulong value = wide ? BitConverter.ToUInt64(b, (int)at) : U32(b, at);
+                        if (value == 0) break;
+                        bool ordinal = wide ? (value & 0x8000000000000000UL) != 0 : (value & 0x80000000UL) != 0;
+                        if (ordinal) { names.Add(dll + ".#" + (value & 0xFFFF)); continue; }
+                        long hint = Offset(b, sections, count, (uint)(value & 0x7FFFFFFF));
+                        names.Add(dll + "." + Text(b, hint < 0 ? -1 : hint + 2, 200).ToLowerInvariant());
+                    }
+                }
+                f.ImportCount = names.Count;
+                if (names.Count > 0)
+                {
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(string.Join(",", names.ToArray())));
+                        f.Imports = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                    }
+                }
+            }
+
+            uint debugRva = U32(b, dirs + 48), debugSize = U32(b, dirs + 52);
+            long debug = debugRva == 0 ? -1 : Offset(b, sections, count, debugRva);
+            for (int i = 0; debug >= 0 && i < 16 && (i + 1) * 28 <= debugSize; i++)
+            {
+                long entry = debug + i * 28;
+                if (U32(b, entry + 12) != 2) continue;
+                long data = U32(b, entry + 24);
+                if (U32(b, data) != 0x53445352) continue;
+                f.Pdb = Text(b, data + 24, 260);
+                break;
+            }
+            return f;
+        }
+
+        [DllImport("advapi32.dll")] static extern int RegQueryInfoKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key, IntPtr name, IntPtr nameSize, IntPtr reserved, IntPtr keys, IntPtr longestKey, IntPtr longestClass, IntPtr values, IntPtr longestName, IntPtr longestValue, IntPtr security, out long written);
+
+        public static DateTime KeyWritten(Microsoft.Win32.RegistryKey key)
+        {
+            long written;
+            if (key == null || RegQueryInfoKey(key.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out written) != 0 || written <= 0) return DateTime.MinValue;
+            return DateTime.FromFileTime(written);
+        }
+
+        public static PeFacts Read(string path, int maxBytes)
+        {
+            byte[] b;
+            using (FileStream s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                int length = (int)Math.Min(s.Length, (long)maxBytes);
+                b = new byte[length];
+                int got = 0;
+                while (got < length) { int r = s.Read(b, got, length - got); if (r <= 0) break; got += r; }
+            }
+            return Parse(b);
+        }
+    }
+
+    public class InputCount
+    {
+        public string Device = "";
+        public int Moves;
+        public int Clicks;
+        public int Keys;
+    }
+
+    public static class InputWatch
+    {
+        [StructLayout(LayoutKind.Sequential)] struct RawDevice { public ushort UsagePage; public ushort Usage; public uint Flags; public IntPtr Target; }
+        [StructLayout(LayoutKind.Sequential)] struct Message { public IntPtr Window; public uint Id; public IntPtr W; public IntPtr L; public uint Time; public int X; public int Y; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct WindowClass
+        {
+            public uint Size; public uint Style; public WindowProc Proc; public int ClassExtra; public int WindowExtra;
+            public IntPtr Instance; public IntPtr Icon; public IntPtr Cursor; public IntPtr Background; public string Menu; public string Name; public IntPtr SmallIcon;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct DeviceEntry { public IntPtr Handle; public uint Type; }
+        delegate IntPtr WindowProc(IntPtr window, uint id, IntPtr w, IntPtr l);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassEx(ref WindowClass c);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateWindowEx(uint ex, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr window, uint id, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern int GetMessage(out Message m, IntPtr window, uint min, uint max);
+        [DllImport("user32.dll")] static extern IntPtr DispatchMessage(ref Message m);
+        [DllImport("user32.dll")] static extern bool PostThreadMessage(uint thread, uint id, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(RawDevice[] devices, uint count, uint size);
+        [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr input, uint command, IntPtr data, ref uint size, uint headerSize);
+        [DllImport("user32.dll")] static extern uint GetRawInputDeviceList([In, Out] DeviceEntry[] list, ref uint count, uint size);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint GetRawInputDeviceInfo(IntPtr device, uint command, IntPtr data, ref uint size);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+
+        static readonly object Gate = new object();
+        static readonly Dictionary<IntPtr, InputCount> Counts = new Dictionary<IntPtr, InputCount>();
+        static readonly Dictionary<IntPtr, string> Names = new Dictionary<IntPtr, string>();
+        static HashSet<uint> Targets = new HashSet<uint>();
+        static WindowProc Keep;
+        static Thread Worker;
+        static uint WorkerId;
+        static IntPtr Buffer = IntPtr.Zero;
+        static int FocusTick;
+        static bool Focused;
+        public static string Error = "";
+        public static bool Running;
+
+        public static void SetTargets(int[] pids)
+        {
+            HashSet<uint> next = new HashSet<uint>();
+            if (pids != null) foreach (int p in pids) next.Add((uint)p);
+            Targets = next;
+        }
+
+        static string DeviceName(IntPtr device)
+        {
+            if (device == IntPtr.Zero) return "";
+            string known;
+            if (Names.TryGetValue(device, out known)) return known;
+            string name = "";
+            uint size = 0;
+            GetRawInputDeviceInfo(device, 0x20000007, IntPtr.Zero, ref size);
+            if (size > 0 && size < 2048)
+            {
+                IntPtr text = Marshal.AllocHGlobal((int)size * 2);
+                try { if ((int)GetRawInputDeviceInfo(device, 0x20000007, text, ref size) > 0) name = Marshal.PtrToStringUni(text) ?? ""; }
+                finally { Marshal.FreeHGlobal(text); }
+            }
+            Names[device] = name;
+            return name;
+        }
+
+        public static string[] Devices()
+        {
+            List<string> found = new List<string>();
+            uint count = 0;
+            uint size = (uint)Marshal.SizeOf(typeof(DeviceEntry));
+            GetRawInputDeviceList(null, ref count, size);
+            if (count == 0 || count > 512) return found.ToArray();
+            DeviceEntry[] list = new DeviceEntry[count];
+            uint got = GetRawInputDeviceList(list, ref count, size);
+            if (got == 0xFFFFFFFF) return found.ToArray();
+            lock (Gate)
+            {
+                for (int i = 0; i < got; i++)
+                {
+                    string kind = list[i].Type == 0 ? "mouse" : list[i].Type == 1 ? "keyboard" : "other";
+                    found.Add(kind + "|" + DeviceName(list[i].Handle));
+                }
+            }
+            return found.ToArray();
+        }
+
+        static bool TargetFocused()
+        {
+            int now = Environment.TickCount;
+            if (now - FocusTick < 100 && now >= FocusTick) return Focused;
+            FocusTick = now;
+            uint pid;
+            GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+            Focused = Targets.Contains(pid);
+            return Focused;
+        }
+
+        static IntPtr Handle(IntPtr window, uint id, IntPtr w, IntPtr l)
+        {
+            if (id == 0x00FF)
+            {
+                try
+                {
+                    uint header = (uint)(8 + IntPtr.Size * 2);
+                    uint size = 256;
+                    if ((int)GetRawInputData(l, 0x10000003, Buffer, ref size, header) > 0 && TargetFocused())
+                    {
+                        int type = Marshal.ReadInt32(Buffer, 0);
+                        IntPtr device = Marshal.ReadIntPtr(Buffer, 8);
+                        lock (Gate)
+                        {
+                            InputCount count;
+                            if (!Counts.TryGetValue(device, out count)) { count = new InputCount(); count.Device = DeviceName(device); Counts[device] = count; }
+                            if (type == 0)
+                            {
+                                ushort buttons = (ushort)Marshal.ReadInt16(Buffer, (int)header + 4);
+                                int x = Marshal.ReadInt32(Buffer, (int)header + 12), y = Marshal.ReadInt32(Buffer, (int)header + 16);
+                                if (x != 0 || y != 0) count.Moves++;
+                                if ((buttons & 0x0155) != 0) count.Clicks++;
+                            }
+                            else if (type == 1)
+                            {
+                                if ((Marshal.ReadInt16(Buffer, (int)header + 2) & 1) == 0) count.Keys++;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return DefWindowProc(window, id, w, l);
+        }
+
+        static void Loop(object ready)
+        {
+            IntPtr window = IntPtr.Zero;
+            try
+            {
+                WorkerId = GetCurrentThreadId();
+                Buffer = Marshal.AllocHGlobal(256);
+                Keep = Handle;
+                WindowClass c = new WindowClass();
+                c.Size = (uint)Marshal.SizeOf(typeof(WindowClass));
+                c.Proc = Keep;
+                c.Instance = GetModuleHandle(null);
+                c.Name = "MieruInput" + Guid.NewGuid().ToString("N");
+                if (RegisterClassEx(ref c) == 0) { Error = "class " + Marshal.GetLastWin32Error(); return; }
+                window = CreateWindowEx(0, c.Name, "", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, c.Instance, IntPtr.Zero);
+                if (window == IntPtr.Zero) { Error = "window " + Marshal.GetLastWin32Error(); return; }
+                RawDevice[] devices = new RawDevice[2];
+                devices[0].UsagePage = 1; devices[0].Usage = 2; devices[0].Flags = 0x100; devices[0].Target = window;
+                devices[1].UsagePage = 1; devices[1].Usage = 6; devices[1].Flags = 0x100; devices[1].Target = window;
+                if (!RegisterRawInputDevices(devices, 2, (uint)Marshal.SizeOf(typeof(RawDevice)))) { Error = "register " + Marshal.GetLastWin32Error(); return; }
+                Running = true;
+                ((ManualResetEvent)ready).Set();
+                Message m;
+                while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref m);
+            }
+            catch (Exception e) { Error = e.Message; }
+            finally
+            {
+                Running = false;
+                if (window != IntPtr.Zero) DestroyWindow(window);
+                ((ManualResetEvent)ready).Set();
+            }
+        }
+
+        public static bool Start()
+        {
+            if (Running) return true;
+            Error = "";
+            ManualResetEvent ready = new ManualResetEvent(false);
+            Worker = new Thread(Loop);
+            Worker.IsBackground = true;
+            Worker.Start(ready);
+            ready.WaitOne(5000);
+            return Running;
+        }
+
+        public static void Stop()
+        {
+            if (Running && WorkerId != 0) PostThreadMessage(WorkerId, 0x0012, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public static InputCount[] Take()
+        {
+            lock (Gate)
+            {
+                InputCount[] taken = new InputCount[Counts.Count];
+                Counts.Values.CopyTo(taken, 0);
+                Counts.Clear();
+                return taken;
+            }
+        }
+    }
+}
+'@
+
+$script:BsmmFactsError = ''
+
+$script:FlaggedPathRegex = New-Object System.Text.RegularExpressions.Regex ('(?i)[A-Z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]+?\.(?:exe|dll|sys|scr)(?![A-Za-z0-9])', [System.Text.RegularExpressions.RegexOptions]::Compiled)
 
 function Get-BsmmSigner {
     param($Sig)
@@ -8457,8 +9654,9 @@ function Get-SignatureForgeryAlerts {
             elseif ($code -ne -2146762486) { $alerts.Add("WARNING: Signature not trusted by Windows (code 0x$('{0:X8}' -f $code), '$signer') -> $path") }
             continue
         }
-        if ($impersonated -and -not (Test-SignedByShippedRoot -Path $path)) {
-            $alerts.Add("FAILURE: '$signer' signature made with a certificate only trusted on this PC (self-made root) -> $path")
+        if (-not (Test-SignedByShippedRoot -Path $path)) {
+            if ($impersonated) { $alerts.Add("FAILURE: Signed as '$signer' with a certificate that only this PC trusts - a made-up publisher -> $path") }
+            else { $alerts.Add("WARNING: Signed as '$signer' with a certificate that only this PC trusts -> $path") }
             continue
         }
         if ($signer -match '^(?i)Roblox Corporation' -and -not $inRoblox -and ([IO.Path]::GetFileName($path) -notmatch '^(?i)Roblox(Player|Studio)Installer')) {
@@ -8531,15 +9729,18 @@ $script:CertRoots = @{}
 function Get-BsmmFileTrust {
     param([string]$Path)
     if ($script:FileTrust.ContainsKey($Path)) { return $script:FileTrust[$Path] }
-    $trust = @{ State = 'unsigned'; Signer = '' }
+    $trust = @{ State = 'unsigned'; Signer = ''; Chain = 'unsigned'; Thumb = '' }
     $sig = Get-BsmmSignature -Path $Path
     if ($sig -and $sig.SignerCertificate) {
         $trust.Signer = Get-BsmmSigner $sig
+        $trust.Thumb = [string]$sig.SignerCertificate.Thumbprint
+        $trust.Chain = 'invalid'
         if ([string]$sig.Status -eq 'HashMismatch') { $trust.State = 'forged' }
         elseif ([string]$sig.Status -eq 'Valid') {
             $thumbprint = [string]$sig.SignerCertificate.Thumbprint
             if (-not $script:CertRoots.ContainsKey($thumbprint)) { $script:CertRoots[$thumbprint] = Get-SignatureRootThumbprint -Certificate $sig.SignerCertificate }
-            if (-not (Test-UserInstalledRootThumbprint -Thumbprint $script:CertRoots[$thumbprint])) { $trust.State = 'signed' }
+            $trust.Chain = 'local'
+            if (-not (Test-UserInstalledRootThumbprint -Thumbprint $script:CertRoots[$thumbprint])) { $trust.State = 'signed'; $trust.Chain = 'microsoft' }
         }
     }
     $script:FileTrust[$Path] = $trust
@@ -9559,12 +10760,15 @@ foreach ($name in $script:MonitoredServices) {
 $script:LastRobloxBuildAnnounced = $null
 
 Initialize-BsmmMonitorBaseline
-foreach ($__scan in @({ Get-InjectedCodeAlerts }, { Get-LoadedFileAlerts -Seconds 90 }, { Get-RunningFingerprintAlerts }, { Get-LoggingTamperAlerts }, { Get-LoggingTamperExtraAlerts }, { Get-HypervisorDmaAlerts }, { Get-SecurityPolicyAlerts }, { Get-ScriptIntegrityAlerts }, { Get-KernelIntegrityAlerts }, { Get-RobloxBridgeAlerts }, { Get-RobloxTamperAlerts }, { Get-InputFilterAlerts }, { Get-ImGuiTraceAlerts }, { Get-RobloxKickAlerts }, { Get-EmulatorAlerts }, { Get-LagSwitchAlerts }, { Get-OtherAccountAlerts }, { Get-SandboxCleanerAlerts }, { Get-TypedHistoryAlerts }, { Get-ShimCacheAlerts })) {
+foreach ($__scan in @({ Get-InjectedCodeAlerts }, { Get-LoadedFileAlerts -Seconds 90 }, { Get-RunningFingerprintAlerts }, { Get-LoggingTamperAlerts }, { Get-LoggingTamperExtraAlerts }, { Get-HypervisorDmaAlerts }, { Get-SecurityPolicyAlerts }, { Get-ScriptIntegrityAlerts }, { Get-KernelIntegrityAlerts }, { Get-RobloxBridgeAlerts }, { Get-RobloxTamperAlerts }, { Get-InputFilterAlerts }, { Get-ImGuiTraceAlerts }, { Get-RobloxKickAlerts }, { Get-EmulatorAlerts }, { Get-LagSwitchAlerts }, { Get-OtherAccountAlerts }, { Get-SandboxCleanerAlerts }, { Get-TypedHistoryAlerts }, { Get-ShimCacheAlerts }, { Get-CaptureCardAlerts }, { Get-PowerShellLoggingAlerts }, { Get-LiveInputAlerts })) {
     try {
         foreach ($__l in @(& $__scan)) {
             if ($__l -like 'FAILURE*' -or $__l -like 'WARNING*') { Write-MonitorAlertOnce -Category 'deep' -Message $__l }
         }
     } catch {}
+}
+if ($script:ScriptLoggingReport.on -and $script:ScriptLoggingReport.before -ne 'on') {
+    Write-MonitorAlert -Message 'PowerShell script logging, a standard Windows setting, was switched on on this PC so the next check can see what was run. It stays on.' -Level NOTE
 }
 [void](Send-BsmmLiveUpdate -Since $monitoringStart)
 $bsmmDeepTick = 0
@@ -9892,6 +11096,9 @@ while ($true) {
             foreach ($l in @(Get-BsmmNewProcessAlerts) + @(Get-RobloxBridgeAlerts)) {
                 if ($l -like 'FAILURE*' -or $l -like 'WARNING*') { Write-MonitorAlertOnce -Category 'deep' -Message $l }
             }
+            foreach ($l in @(Get-LiveInputAlerts)) {
+                if ($l -like 'FAILURE*' -or $l -like 'WARNING*') { Write-MonitorAlert -Message $l }
+            }
         }
         if ($bsmmDeepTick % 30 -eq 0) {
             $ready = Get-BsmmPendingPids -Age 8
@@ -9930,6 +11137,7 @@ while ($true) {
 }
 } finally {
     Stop-BsmmLogoAnimation
+    if ('BSMM.InputWatch' -as [type]) { [BSMM.InputWatch]::Stop() }
     Clear-MonitorStatusLine
     $elapsed = (Get-Date) - $monitoringStart
     Write-MonitorAlert -Message ("Mieru monitor stopped after {0:hh\:mm\:ss} ({1} fail, {2} warn, {3} info)" -f $elapsed, $script:MonitorAlertCounts.FAIL, $script:MonitorAlertCounts.WARN, $script:MonitorAlertCounts.INFO) -Level INFO

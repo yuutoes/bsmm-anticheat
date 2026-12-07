@@ -2,6 +2,7 @@
 import { createHmac, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import worker from '../worker.js';
+import { RULES } from './rules.fixture.mjs';
 
 export const ADMIN = 'admin-secret-admin-secret-admin-secret-0001';
 export const RELAY = 'https://relay.test';
@@ -32,8 +33,9 @@ function d1(db) {
   };
 }
 
-// Options: `script` replaces the served script; `users` and `games` name Roblox ids ({ id: name }).
-export function createRelay({ script = SCRIPT, users = {}, games = {} } = {}) {
+// Options: `script` replaces the served script; `users` and `games` name Roblox ids ({ id: name });
+// `rules` are uploaded before the first key is made (null leaves the relay without any).
+export function createRelay({ script = SCRIPT, users = {}, games = {}, rules = RULES } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   const env = { DB: d1(sqlite), ADMIN_SECRET: ADMIN, SCRIPT_BASE_URL: 'https://scripts.test', REPORT_LIMITER: { limit: async () => ({ success: true }) } };
   const discord = [];          // every request the relay sent to a Discord webhook
@@ -91,6 +93,11 @@ export function createRelay({ script = SCRIPT, users = {}, games = {} } = {}) {
     sql: (query, ...args) => sqlite.prepare(query).all(...args),
 
     async tenant(name = 'BSMM', extra = {}) {
+      if (rules) {
+        const saved = await call('PUT', '/admin/rules', { key: ADMIN, body: rules });
+        if (saved.status !== 200) throw new Error(`rules: ${saved.status} ${saved.text}`);
+        rules = null;
+      }
       const made = await call('POST', '/admin/keys', { key: ADMIN, body: { name, webhook_url: 'https://discord.com/api/webhooks/123456789012345678/token-abc-0123456789abcdefghij', ...extra } });
       if (made.status !== 201) throw new Error(`tenant: ${made.status} ${made.text}`);
       return made.json;

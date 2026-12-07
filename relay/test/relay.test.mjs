@@ -187,7 +187,7 @@ test('a clean report from the verified account is trusted', async () => {
   const { key } = await relay.tenant();
   const { detail } = await reported(relay, key, { roblox_id: '1001', player: 'Tester' });
   assert.equal(detail.status, 'reported');
-  assert.deepEqual(detail.verdict, { score: 100, label: 'TRUSTED' });
+  assert.deepEqual(detail.verdict, { score: 100, label: 'TRUSTED', tier: 'clear' });
   assert.deepEqual(detail.flags, []);
   assert.equal(detail.roblox.current.name, 'user1001');
   assert.equal(detail.roblox.games[0].name, 'Game 77');
@@ -204,10 +204,10 @@ test('the relay derives each check status from its lines, not from the client', 
     ],
   });
   assert.deepEqual(detail.checks.map((check) => check.status), ['FAIL', 'WARN', 'PASS']);
-  assert.deepEqual(detail.checks[0].lines[0], { level: 'FAIL', text: 'cheat loader found -> C:\\x.exe' });
-  assert.equal(detail.failed, 1);
-  assert.equal(detail.review, 1);
-  assert.equal(detail.verdict.score, 78);
+  assert.deepEqual(detail.checks[0].lines[0], { level: 'FAIL', text: 'cheat loader found -> C:\\x.exe', grade: 'lead' });
+  assert.equal(detail.failed, 0, 'a finding no rule vouches for is a lead, however the script labelled it');
+  assert.equal(detail.review, 2);
+  assert.equal(detail.verdict.tier, 'clear');
 });
 
 test('a scan that finished too fast is flagged', async () => {
@@ -215,8 +215,8 @@ test('a scan that finished too fast is flagged', async () => {
   const { key } = await relay.tenant();
   const { detail } = await reported(relay, key, {}, {}, 4);
   assert.deepEqual(flagCodes(detail), ['fast_scan']);
-  assert.equal(detail.verdict.label, 'HIGH RISK', 'a report that cannot be the real scan is never better than high risk');
-  assert.equal(detail.verdict.score, 25);
+  assert.equal(detail.verdict.label, 'SUSPICIOUS', 'a report that cannot be the real scan is strong evidence, however clean it looks');
+  assert.equal(detail.verdict.score, 50);
 });
 
 test('missing checks and a wrong script version are flagged', async () => {
@@ -225,7 +225,7 @@ test('missing checks and a wrong script version are flagged', async () => {
   const { detail } = await reported(relay, key, {}, { v: '1.2.0', checks: [{ name: 'Alpha', lines: ['SUCCESS: ok'] }] });
   assert.deepEqual(flagCodes(detail), ['missing_checks', 'version_mismatch']);
   assert.match(detail.flags.find((flag) => flag.code === 'missing_checks').text, /Beta, Gamma/);
-  assert.equal(detail.verdict.label, 'HIGH RISK');
+  assert.equal(detail.verdict.label, 'SUSPICIOUS', 'two signs of the same thing are still one kind of evidence');
 });
 
 test('a report from another IP address is flagged', async () => {
@@ -296,7 +296,7 @@ test('a Discord outage does not lose the report', async () => {
 
 // ---------------------------------------------------------------- Discord layout
 
-test('the Discord message leads with the verdict and groups findings by check', async () => {
+test('the Discord message groups repeated findings and cannot be broken by what a PC sends', async () => {
   const relay = createRelay();
   const { key } = await relay.tenant('BSMM', { view_url: 'https://site.test/staff/pc-checks' });
   const { check } = await reported(relay, key, { roblox_id: '1001', player: 'Tester', requested_by: 'Mod' }, {
@@ -307,16 +307,17 @@ test('the Discord message leads with the verdict and groups findings by check', 
     ],
   });
   const { payload, file } = relay.discord[0];
-  const [summary, failed] = payload.embeds;
-  assert.match(summary.title, /^REVIEW 78\/100 . Tester$/);
+  const [summary, evidence] = payload.embeds;
+  assert.match(summary.title, /^NOTHING SOLID . Tester$/);
   assert.match(summary.description, /user1001/);
   assert.match(summary.description, /Mod/);
   assert.ok(summary.description.includes(`https://site.test/staff/pc-checks/${check.id}`));
-  assert.equal(summary.fields.find((field) => field.name.startsWith('Review')).value, 'Beta');
-  assert.match(failed.title, /^Failed \(1\)$/);
-  assert.equal(failed.description.match(/Forged root/g).length, 1, 'duplicate findings are shown once');
-  assert.match(failed.description, /\+2 more/);
-  assert.ok(!failed.description.replace(/^```text\n|```$/g, '').includes('`'), 'backticks cannot break the code block');
+  assert.match(summary.footer.text, /0 confirmed, 0 strong, 7 leads/);
+  assert.equal(evidence.title, 'Evidence');
+  assert.equal(evidence.description.match(/Forged root/g).length, 1, 'findings of one kind are shown once');
+  assert.match(evidence.description, /LEAD {2}Alpha: Forged root 'cert' \(user store\) \(x6\)/);
+  assert.match(evidence.description, /LEAD {2}Beta: odd setting/);
+  assert.ok(!evidence.description.replace(/^```text\n|```$/g, '').includes('`'), 'backticks cannot break the code block');
   assert.ok(JSON.stringify(payload.embeds).length < 5900);
   assert.match(file.text, /\[FAIL\] Alpha/);
   assert.match(file.text, /five/);
@@ -348,7 +349,7 @@ test('a report without program data still reads back the same way', async () => 
   const relay = createRelay();
   const { key } = await relay.tenant();
   const { detail } = await reported(relay, key, { roblox_id: '1001' });
-  assert.deepEqual(detail.programs, { skew_seconds: 0, runs: [], matches: [] });
+  assert.deepEqual(detail.programs, { skew_seconds: 0, runs: [], matches: [], devices: [] });
 });
 
 test('programs are lined up against the matches the bot says the player was in', async () => {
@@ -390,6 +391,21 @@ test('programs are lined up against the matches the bot says the player was in',
 
   const served = relay.sql('SELECT matches FROM checks WHERE id = ?', check.id)[0].matches;
   assert.ok(served.includes('4812'));
+});
+
+test('a program Windows recorded by name only is listed but not held against the player', async () => {
+  const relay = createRelay();
+  const { key } = await relay.tenant();
+  const matches = [{ id: '1', started_at: unix() - 7200, ended_at: unix() - 5400 }, { id: '2', started_at: unix() - 3000, ended_at: unix() - 1500 }];
+  const bare = { sig: 'unknown', src: 'journal' };
+  const { detail } = await reported(relay, key, { roblox_id: '1001', matches }, {
+    clock: unix(),
+    programs: [ran('TASKHOSTW.EXE', 7200 + 90, bare), ran('TASKHOSTW.EXE', 3000 + 45, bare), ran('C:\\Tools\\unread.exe', 3000 + 20, { sig: 'unknown' })],
+  });
+  assert.ok(detail.programs.matches[0].runs.some((run) => run.name === 'TASKHOSTW.EXE'), 'still shown to staff');
+  assert.deepEqual(flagCodes(detail), ['match_programs']);
+  assert.ok(!detail.flags[0].text.includes('TASKHOSTW'));
+  assert.match(detail.flags[0].text, /unread\.exe/, 'a file with a known place whose signature could not be read still counts');
 });
 
 test('the player is never told which matches are being compared', async () => {
@@ -464,6 +480,44 @@ test('launch history that disappears between two checks of the same PC is flagge
   assert.deepEqual(flagCodes(same.detail), [], 'only the change since the last check is flagged');
 });
 
+test('a storage device plugged in or pulled out around a match is flagged', async () => {
+  const relay = createRelay();
+  const { key } = await relay.tenant();
+  const matches = [{ id: '1', started_at: unix() - 7200, ended_at: unix() - 5400 }];
+  const { detail } = await reported(relay, key, { roblox_id: '1001', matches }, {
+    clock: unix(),
+    devices: [
+      { name: 'Stick A USB Device', connected: unix() - 7200 - 300, removed: unix() - 5400 - 60 },
+      { name: 'Old Drive', connected: unix() - 90_000, removed: unix() - 86_000 },
+      { name: 'x'.repeat(200), connected: 'soon' },
+      'not a device',
+    ],
+  });
+  assert.deepEqual(flagCodes(detail), ['storage_during_match']);
+  assert.equal(detail.flags[0].level, 'WARN');
+  assert.match(detail.flags[0].text, /Stick A USB Device/);
+  assert.ok(!detail.flags[0].text.includes('Old Drive'));
+  assert.deepEqual(detail.programs.devices.map((device) => device.name), ['Stick A USB Device', 'Old Drive'], 'a device with no usable time is dropped');
+  near(detail.programs.devices[0].removed, Date.now() - 5_460_000, 'kept in milliseconds');
+
+  const none = await reported(relay, key, { roblox_id: '2002' }, { pc: 'e'.repeat(64), roblox: { userId: '2002', accounts: [{ id: '2002', sources: ['logs'] }], games: [] }, devices: [{ name: 'Stick', connected: unix() - 60 }] });
+  assert.deepEqual(flagCodes(none.detail), [], 'with no matches to compare there is nothing to flag');
+});
+
+test('script logging that a check switched on and that is off again at the next one is flagged', async () => {
+  const relay = createRelay();
+  const { key } = await relay.tenant();
+  const first = await reported(relay, key, { roblox_id: '1001' }, { logging: { before: 'unset', on: true } });
+  assert.deepEqual(flagCodes(first.detail), [], 'the first check of a PC has nothing to compare with');
+  const again = await reported(relay, key, { roblox_id: '1001' }, { logging: { before: 'unset', on: true } });
+  assert.deepEqual(flagCodes(again.detail), ['logging_removed']);
+  assert.equal(again.detail.flags[0].level, 'FAIL');
+  const kept = await reported(relay, key, { roblox_id: '1001' }, { logging: { before: 'on', on: true } });
+  assert.deepEqual(flagCodes(kept.detail), []);
+  const odd = await reported(relay, key, { roblox_id: '1001' }, { logging: 'yes' });
+  assert.deepEqual(flagCodes(odd.detail), [], 'a report that says nothing about logging is not held against the player');
+});
+
 test('Discord shows when programs ran, as times that count up on their own', async () => {
   const relay = createRelay();
   const { key } = await relay.tenant();
@@ -496,11 +550,8 @@ test('Discord shows when programs ran, as times that count up on their own', asy
 
 const hashOf = (letter) => letter.repeat(64);
 const pcOf = (n) => String(n).padStart(64, '0');
-const flaggedChecks = [
-  { name: 'Alpha', lines: ['FAILURE: one'] },
-  { name: 'Beta', lines: ['FAILURE: two'] },
-  { name: 'Gamma', lines: ['FAILURE: three'] },
-];
+// One finding the rules call strong: that, not the number of failed checks, is what flags a PC.
+const flaggedChecks = [...report().checks, { name: 'Logs', lines: ['FAILURE: History wiped at 10:00'] }];
 // A check of its own PC and player that ran the given programs; `flagged` gives it findings of its own.
 const pcReport = (relay, key, n, programs, flagged = false, extra = {}) => reported(relay, key, { roblox_id: String(3000 + n) }, {
   pc: pcOf(n),
@@ -643,7 +694,7 @@ test('a file the live monitor sees loaded during a match is remembered for later
     const { check, session } = await relay.started(key, { mode: 'monitor', roblox_id: String(3000 + n) });
     const live = (extra) => ({ v: '1.3.0', state: 'RUNNING', elapsed: 60, admin: true, counts: { fail: 0, warn: 0, info: 1 }, recent: [], roblox: report().roblox, pc: pcOf(n), ...extra });
     assert.equal((await relay.send(session, live(), { path: '/v1/live', seq: 1 })).status, 200);
-    const seen = { counts: { fail: 2, warn: 0, info: 1 }, loaded: [loadedInto('helper.dll', 'Discord.exe'), { hash: 'nope' }] };
+    const seen = { counts: { fail: 2, warn: 0, info: 1 }, recent: ['[10:00:01] [FAIL] Mouse input no device produced (41 moves)'], loaded: [loadedInto('helper.dll', 'Discord.exe'), { hash: 'nope' }] };
     assert.equal((await relay.send(session, live(seen), { path: '/v1/live', seq: 2 })).status, 200);
     assert.equal((await relay.send(session, live(seen), { path: '/v1/live', seq: 3 })).status, 200);
     assert.equal(relay.sql('SELECT COUNT(*) AS n FROM program_sightings WHERE check_id = ?', check.id)[0].n, 1, 'kept once however often it is sent');
@@ -676,7 +727,7 @@ test('the list can be searched, filtered and paged', async () => {
   await reported(relay, key, { roblox_id: '2002', player: 'Bob_100%' }, {
     pc: 'b'.repeat(64),
     roblox: { userId: '2002', accounts: [{ id: '2002', sources: ['switcher'] }], games: [] },
-    checks: [{ name: 'Alpha', lines: ['FAILURE: cheat loader found'] }, { name: 'Beta', lines: ['SUCCESS: ok'] }, { name: 'Gamma', lines: ['SUCCESS: ok'] }],
+    checks: [...report().checks, { name: 'Logs', lines: ['FAILURE: History wiped at 10:00'] }],
   });
   await relay.issue(key, { player: 'Carol' });
 
@@ -692,7 +743,7 @@ test('the list can be searched, filtered and paged', async () => {
   assert.deepEqual(await names('q=user1001'), ['Alice'], 'resolved account names are searchable');
   assert.deepEqual(await names('q=' + encodeURIComponent('100%')), ['Bob_100%'], 'wildcards are literal');
   assert.deepEqual(await names('q=%25'), ['Bob_100%']);
-  assert.deepEqual(await names('verdict=REVIEW'), ['Bob_100%']);
+  assert.deepEqual(await names('verdict=SUSPICIOUS'), ['Bob_100%']);
   assert.deepEqual(await names('verdict=TRUSTED'), ['Alice']);
 
   const page = (await relay.call('GET', '/v1/checks?limit=2', { key })).json;
@@ -732,7 +783,7 @@ test('the live monitor creates one message, edits it, then closes', async () => 
   assert.equal((await relay.send(session, live('RUNNING'), { path: '/v1/live', seq: 1 })).status, 200);
   assert.equal(relay.discord.at(-1).method, 'POST');
 
-  const alert = live('RUNNING', { elapsed: 180, counts: { fail: 1, warn: 0, info: 1 }, recent: ['[12:00:01] [FAIL] overlay window from untrusted path'] });
+  const alert = live('RUNNING', { elapsed: 180, counts: { fail: 1, warn: 0, info: 1 }, recent: ['[12:00:01] [FAIL] Mouse input no device produced (41 moves)'] });
   assert.equal((await relay.send(session, alert, { path: '/v1/live', seq: 2 })).status, 200);
   assert.equal(relay.discord.at(-1).method, 'PATCH');
   assert.ok(relay.discord.at(-1).url.includes('/messages/'));
@@ -740,11 +791,11 @@ test('the live monitor creates one message, edits it, then closes', async () => 
 
   let detail = (await relay.call('GET', `/v1/checks/${check.id}`, { key })).json;
   assert.equal(detail.status, 'live');
-  assert.equal(detail.verdict.score, 90);
+  assert.equal(detail.verdict.tier, 'strong');
   assert.equal(detail.live.alerts[0].level, 'FAIL');
-  assert.equal(detail.failed, 1, 'the list counts live alerts, a monitor has no checks of its own');
+  assert.equal(detail.failed, 1, 'the list counts solid live alerts, a monitor has no checks of its own');
 
-  const ended = live('ENDED', { elapsed: 600, counts: { fail: 1, warn: 0, info: 1 }, log: ['[12:00:01] [FAIL] overlay window from untrusted path', '[12:05:00] [INFO] stopped'] });
+  const ended = live('ENDED', { elapsed: 600, counts: { fail: 1, warn: 0, info: 1 }, log: ['[12:00:01] [FAIL] Mouse input no device produced (41 moves)', '[12:05:00] [INFO] stopped'] });
   assert.equal((await relay.send(session, ended, { path: '/v1/live', seq: 3 })).status, 200);
   assert.equal(relay.discord.at(-1).file.name, `${check.id}-live-monitor.txt`);
   detail = (await relay.call('GET', `/v1/checks/${check.id}`, { key })).json;

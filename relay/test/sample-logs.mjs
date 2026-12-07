@@ -27,7 +27,25 @@ const NOW = Date.now();
 let clock = NOW;
 Date.now = () => clock;
 
-const relay = createRelay({ script: source, users, games });
+// Rules for the invented findings below, so the samples come out judged. They are not the league's rules.
+const SAMPLE_RULES = {
+  version: 1,
+  words: { matcha: 'strong' },
+  noise: ['^Displays & Desktops \\| 2 displays connected'],
+  unrelated: [],
+  lines: [
+    { id: 'sample-code', match: '^Code Fingerprints \\| Executor Lua functions inside a program', grade: 'confirmed', group: 'code', means: 'A program on this PC holds the code of a Roblox cheat.', ask: 'What is this program, and why was it running?' },
+    { id: 'sample-named', match: '^(Cheat Files & Shortcuts|Service Memory Traces) \\| .*\\[', grade: 'word', group: 'disk', means: 'A file named after a known Roblox cheat is on this PC.', ask: 'What is this, and when did you last use it?' },
+    { id: 'sample-driver', match: '^Vulnerable Drivers \\| Known vulnerable driver loaded', grade: 'strong', group: 'kernel', means: 'A driver that kernel cheats use to get in was loaded.', ask: 'Which tool loaded this driver?' },
+    { id: 'sample-wipe', match: '^Change Journal Evidence \\| Program deleted', grade: 'strong', group: 'wipe', means: 'A program was deleted minutes before the check.', ask: 'What was deleted before the check, and why?' },
+    { id: 'sample-overlay', match: '^Live monitor \\| Transparent click-through overlay', grade: 'strong', group: 'live', means: 'A see-through window was drawn over the game during the match.', ask: 'What was drawing over the game?' },
+    { id: 'sample-bridge', match: '^Live monitor \\| Roblox connected to a program on this PC', grade: 'strong', group: 'bridge', means: 'Roblox was talking to another program on this PC during the match.', ask: 'Which program was Roblox connected to?' },
+  ],
+  flags: {},
+  serve: {},
+};
+
+const relay = createRelay({ script: source, users, games, rules: SAMPLE_RULES });
 const { key } = await relay.tenant('BSMM');
 const pc = (seed) => seed.repeat(64).slice(0, 64);
 
@@ -264,8 +282,15 @@ await pcCheck(0.2, () => ({ roblox_id: id('Vortex'), player: 'Vortex', requested
   programs: activity({ uptime: 19, extra: [
     ran(MATCHA, 1564, 'prefetch', 'missing'), ran(MATCHA, 189, 'prefetch', 'missing'), ran(MATCHA, 58.5, 'prefetch', 'missing'),
     ran(MATCHA, 58.5, 'launch', 'missing'), ran(MATCHA, 58.5, 'bam', 'missing'), ran(MATCHA, 21, 'exit', 'missing'),
-    ran(SVC, 1563.5), ran(SVC, 188.5), ran(SVC, 58), ran(SVC, 58, 'launch'), ran(SVC, 16, 'running'),
+    ...[ran(SVC, 1563.5), ran(SVC, 188.5), ran(SVC, 58), ran(SVC, 58, 'launch'), ran(SVC, 16, 'running')].map((run) => ({ ...run, hash: pc('e4') })),
   ] }),
+  files: [
+    { path: SVC, hash: pc('e4'), size: 4_812_800, built: ago(4300), chain: 'local', signer: 'Microsoft Windows', company: 'Microsoft Corporation', thumb: '9a41c0de77', pdb: 'mx\\loader.pdb', orig: 'mx-loader.exe', imports: pc('b7'), import_count: 212 },
+    { path: `${HOME}\\Documents\\tools\\fps-cap.exe`, hash: pc('d2'), size: 318_464, built: ago(90_000), chain: 'unsigned', pdb: 'fpscap.pdb', orig: 'fps-cap.exe', imports: pc('c9'), import_count: 64 },
+    { path: 'D:\\Portable\\hwinfo\\HWiNFO64.exe', hash: pc('f1'), size: 9_240_000, built: ago(40_000), chain: 'microsoft', signer: 'Martin Malik - REALiX', company: 'REALiX', thumb: '55aa10fe21', orig: 'HWiNFO64.EXE', import_count: 480 },
+  ],
+  devices: [{ name: 'SanDisk Ultra USB Device', connected: ago(61), removed: ago(20) }, { name: 'Kingston DataTraveler 3.0', connected: ago(9000), removed: ago(8990) }],
+  logging: { before: 'off', on: true },
   facts: facts('0h 19m'),
   checks: checks({
     'Session': ['WARNING: The PC was restarted 19 minutes before the check', 'INFO: Logged on 18m ago'],
@@ -299,10 +324,20 @@ await start(0.02, { roblox_id: id('Wisp'), player: 'Wisp', requested_by: 'Ivo' }
 // ---- read everything back the way the website does --------------------------------------------------
 
 clock = NOW;
+
+// What staff decided afterwards: how four of the checks ended, and one file marked as a cheat.
+const reported = (await relay.call('GET', '/v1/checks?limit=50', { key })).json.checks.filter((check) => check.verdict);
+const latest = (player) => reported.find((check) => check.player === player);
+for (const [player, outcome, by, note] of [['Vortex', 'banned', 'Mara', 'Admitted it in the ticket'], ['Frost', 'banned', 'Dex', ''], ['Quill', 'cleared', 'Mara', ''], ['Drift', 'cleared', 'Dex', 'Clean on a second check']]) {
+  await relay.call('PUT', `/v1/checks/${latest(player).id}/outcome`, { key, body: { outcome, by, note } });
+}
+await relay.call('PUT', '/v1/marks', { key, body: { kind: 'hash', value: pc('e4'), verdict: 'cheat', check_id: latest('Vortex').id, by: 'Mara', note: 'The loader from the ticket' } });
+
 const list = (await relay.call('GET', '/v1/checks?limit=50', { key })).json;
 const details = {};
 for (const check of list.checks) details[check.id] = (await relay.call('GET', `/v1/checks/${check.id}`, { key })).json;
+const stats = (await relay.call('GET', '/v1/stats', { key })).json;
 
-writeFileSync(output, JSON.stringify({ generatedAt: NOW, list, details }));
+writeFileSync(output, JSON.stringify({ generatedAt: NOW, list, details, stats }));
 console.log(`${list.checks.length} sample checks written to ${output}`);
 for (const check of list.checks) console.log(`  ${check.id}  ${check.status.padEnd(10)} ${String(check.verdict?.score ?? '-').padStart(3)} ${(check.verdict?.label ?? '').padEnd(10)} ${check.mode.padEnd(7)} ${check.player}  flags=${details[check.id].flags.map((flag) => flag.code).join(',')}`);
